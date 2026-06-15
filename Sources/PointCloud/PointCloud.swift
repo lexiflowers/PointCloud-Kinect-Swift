@@ -93,7 +93,7 @@ struct PointCloud {
                 let filename = String(format: "frame_%04d.ply", savedFrames)
                 let snapshot = Array(points.prefix(count))  // Copy to avoid mutability issues
                 let frameCount = count
-                var outURL: URL
+                let outURL: URL
                 if #available(macOS 13.0, *) {
                     outURL = outputDir.appending(
                         path: String(format: "frame_%04d.ply", savedFrames))

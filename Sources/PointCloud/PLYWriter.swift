@@ -71,7 +71,11 @@ enum PLYWriter {
     @inline(__always)
     private static func appendFloat32(_ buffer: inout [UInt8], _ value: Float) {
         var bits = value.bitPattern  // UInt32, same bit pattern
-        bits = CFSwapInt32HostToLittle(bits)  // no-op on LE hardware
+        #if arch(arm64) || arch(x86_64)
+            // no-op on LE hardware
+        #else
+            bits = CFSwapInt32HostToLittle(bits)  // no-op on LE hardware
+        #endif
         buffer.append(UInt8(bits & 0xFF))
         buffer.append(UInt8((bits >> 8) & 0xFF))
         buffer.append(UInt8((bits >> 16) & 0xFF))

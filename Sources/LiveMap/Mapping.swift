@@ -659,12 +659,15 @@ enum Tracker {
         var t = initial
         let exposure =
             previous.flatMap { levels -> (gain: Float, offset: Float)? in
-                guard let finest = levels.first else { return nil }
+                guard let finest = levels.count > 2 ? levels[0] : nil,
+                    let coarse = levels.count > 2 ? levels[2] : levels.first
+                else { return nil }
                 return estimateExposure(
-                    current: current[0], previous: finest,
+                    current: levels.count > 2 ? current[0] : current[2],
+                    previous: levels.count > 2 ? finest : coarse,
                     previousPose: previousPose, pose: initial)
             } ?? (gain: 1, offset: 0)
-        if let previousCoarse = previous.flatMap({ $0.count > 2 ? $0[2] : nil }) {
+        if let previousCoarse = previous.flatMap({ $0.count > 2 ? $0[2] : $0.first }) {
             t = rotationPrealign(
                 current: current[2], previous: previousCoarse,
                 previousPose: previousPose, pose: t,
@@ -679,7 +682,9 @@ enum Tracker {
             let view = model.render(
                 cameraToWorld: renderPose, width: level.width, height: level.height,
                 fx: level.fx, fy: level.fy, cx: level.cx, cy: level.cy)
-            let refLevel = previous.flatMap { $0.count > levelIndex ? $0[levelIndex] : nil }
+            let refLevel = previous.flatMap {
+                $0.count > levelIndex ? $0[levelIndex] : (levelIndex == 2 ? $0.first : nil)
+            }
             let gradientThreshold = refLevel.map(strongGradientThreshold) ?? .infinity
             let levelGate = gate * (levelIndex == 2 ? 2 : (levelIndex == 1 ? 1.5 : 1))
             let maxGate: Float = levelIndex == 2 ? 0.20 : 0.15
@@ -726,7 +731,7 @@ enum Tracker {
         let finalView = model.render(
             cameraToWorld: renderPose, width: finalLevel.width, height: finalLevel.height,
             fx: finalLevel.fx, fy: finalLevel.fy, cx: finalLevel.cx, cy: finalLevel.cy)
-        let finalReference = previous.flatMap { $0.count > 0 ? $0[0] : nil }
+        let finalReference = previous.flatMap { $0.count > 2 ? $0[0] : nil }
         let threshold = finalReference.map(strongGradientThreshold) ?? .infinity
         finalLinearization = linearize(
             current: current[0], previous: finalReference, previousPose: previousPose,
@@ -752,14 +757,21 @@ enum Tracker {
             (correction[0] * correction[0] + correction[1] * correction[1]
                 + correction[2] * correction[2]).squareRoot())
         let finite = translationError.isFinite && rotationError.isFinite && rmse.isFinite
-        let bounded = translationError < max(0.25, 6 * gate) && rotationError < 0.5
-        let ok = finite && bounded && finalLinearization.inliers >= 100 && ratio > 0.2
+        // A weak Hessian direction blocks fusion, not pose display: planar
+        // scenes can still yield a useful constrained update. Keep pose
+        // acceptance compatible with the legacy 20% inlier threshold.
+        let bounded = translationError < max(0.25, 3 * gate) && rotationError < 0.5
+        let ok =
+            finite && bounded && finalLinearization.inliers >= 100
+            && ratio > 0.2 && rmse < 0.03
+        // Use the fitted eigenvalues/covariance as diagnostics until a stable
+        // sensor-specific degeneracy floor is calibrated on replay data. The
+        // previous guessed floor and covariance-invertibility check rejected
+        // many otherwise usable scans.
         let fusionAllowed =
-            ok && ratio > 0.5 && rmse < 0.015
-            && smallest > 1e-6 && conditionRatio > 1e-6
-            && covariance != nil
-            && translationError <= max(0.03, 3 * gate)
-            && rotationError <= max(0.02, 3 * gate / max(0.5, 2.0))
+            ok && ratio > 0.35 && rmse < 0.02
+            && translationError <= max(0.05, 3 * gate)
+            && rotationError <= max(0.03, 3 * gate / 1.5)
         return Result(
             pose: ok ? t : initial, inlierRatio: ratio, rmse: rmse, ok: ok,
             fusionAllowed: fusionAllowed, smallestEigenvalue: smallest,
@@ -785,6 +797,36 @@ enum Tracker {
             }
         }
         return (points, normals)
+    }
+
+    /// Fast coarse-level overlap score for trying stored camera poses after loss.
+    static func projectiveScore(
+        current: RGBDPyramidLevel, model: TrackModel, candidate: Mat4
+    ) -> Float {
+        let view = model.render(
+            cameraToWorld: candidate, width: current.width, height: current.height,
+            fx: current.fx, fy: current.fy, cx: current.cx, cy: current.cy)
+        var tested = 0
+        var matches = 0
+        for row in Swift.stride(from: 1, to: current.height - 1, by: 2) {
+            for column in Swift.stride(from: 1, to: current.width - 1, by: 2) {
+                let i = row * current.width + column
+                guard current.depthMeters[i].isFinite,
+                    simd_length_squared(current.normals[i]) > 0.5
+                else { continue }
+                tested += 1
+                let p = current.vertices[i]
+                let x = Int((current.fx * p.x / p.z + current.cx).rounded())
+                let y = Int((current.fy * p.y / p.z + current.cy).rounded())
+                guard x >= 0, x < current.width, y >= 0, y < current.height else { continue }
+                let j = y * current.width + x
+                guard view.depth[j].isFinite, abs(view.depth[j] - p.z) < 0.15,
+                    simd_dot(current.normals[i], view.normals[j]) > 0.7
+                else { continue }
+                matches += 1
+            }
+        }
+        return Float(matches) / Float(max(tested, 1))
     }
 
     private static func linearize(
@@ -1227,6 +1269,11 @@ struct LiveSnapshot {
     var note: String
 }
 
+private struct RelocalizationKeyframe {
+    var pose: Mat4
+    var coarse: RGBDPyramidLevel
+}
+
 final class MappingPipeline: @unchecked Sendable {
     struct Stats {
         var fps: Double = 0
@@ -1297,6 +1344,25 @@ final class MappingPipeline: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func appendRelocalizationKeyframe(
+        pose: Mat4, pyramid: [RGBDPyramidLevel],
+        to keyframes: inout [RelocalizationKeyframe]
+    ) {
+        guard let coarse = pyramid.last else { return }
+        if let last = keyframes.last {
+            let delta = logSE3(simd_inverse(last.pose) * pose)
+            let rotation =
+                (delta[0] * delta[0] + delta[1] * delta[1]
+                + delta[2] * delta[2]).squareRoot()
+            let translation =
+                (delta[3] * delta[3] + delta[4] * delta[4]
+                + delta[5] * delta[5]).squareRoot()
+            guard translation >= 0.30 || rotation >= 15 * Double.pi / 180 else { return }
+        }
+        keyframes.append(RelocalizationKeyframe(pose: pose, coarse: coarse))
+        if keyframes.count > 24 { keyframes.remove(at: 1) }  // preserve the origin view
+    }
+
     private func run() {
         var pose = Mat4.identity
         var lostFrames = 0
@@ -1309,6 +1375,8 @@ final class MappingPipeline: @unchecked Sendable {
         var lastMotionTime: UInt64?
         var previousRGBD: [RGBDPyramidLevel]?
         var previousRGBDPose = Mat4.identity
+        var relocalizationKeyframes: [RelocalizationKeyframe] = []
+        var recoveryFramesRemaining = 0
         var predictionSigma: Float = 0.03
         var fps = 0.0
 
@@ -1335,6 +1403,8 @@ final class MappingPipeline: @unchecked Sendable {
                 lastMotionTime = nil
                 previousRGBD = nil
                 previousRGBDPose = .identity
+                relocalizationKeyframes.removeAll(keepingCapacity: true)
+                recoveryFramesRemaining = 0
                 predictionSigma = 0.03
                 lock.lock()
                 snap.note = "map reset"
@@ -1383,7 +1453,7 @@ final class MappingPipeline: @unchecked Sendable {
                 let intervalRatio =
                     Double(currentMotionTime - lastTimeForPose)
                     / Double(lastTimeForPose - olderTime)
-                predictedPose = pose * powerSE3(delta, intervalRatio)
+                predictedPose = pose * powerSE3(delta, min(intervalRatio, 3))
             }
             let adaptiveGate = min(0.15, max(0.025, 3 * predictionSigma))
             let poseBeforeFrame = pose
@@ -1400,6 +1470,7 @@ final class MappingPipeline: @unchecked Sendable {
             var poseCovariance: [Double]?
             var fusionAllowed = false
             var poseEstimateValid = false
+            var didRelocalizeCurrentFrame = false
 
             if usableCount < 150 {
                 state = "too few usable points (outside 0.5–4.0 m or featureless?)"
@@ -1411,6 +1482,11 @@ final class MappingPipeline: @unchecked Sendable {
                         pose: pose)
                     previousRGBD = proc.rgbdPyramid
                     previousRGBDPose = pose
+                    if let coarse = proc.rgbdPyramid.last {
+                        relocalizationKeyframes = [
+                            RelocalizationKeyframe(pose: pose, coarse: coarse)
+                        ]
+                    }
                 } else {
                     model.integrate(
                         points: proc.trackPoints, normals: proc.trackNormals, pose: pose)
@@ -1418,10 +1494,58 @@ final class MappingPipeline: @unchecked Sendable {
                 fusionAllowed = true
                 poseEstimateValid = true
             } else if proc.rgbdPyramid.count >= 3 {
-                let r = Tracker.alignProjective(
+                var r = Tracker.alignProjective(
                     current: proc.rgbdPyramid, previous: previousRGBD,
                     previousPose: previousRGBDPose, model: model,
                     initial: predictedPose, gate: adaptiveGate)
+                if !r.ok {
+                    let stableRetry = Tracker.alignProjective(
+                        current: proc.rgbdPyramid, previous: previousRGBD,
+                        previousPose: previousRGBDPose, model: model,
+                        initial: pose, gate: 0.15)
+                    if stableRetry.ok { r = stableRetry }
+                }
+                if !r.ok, lostFrames >= 2, lostFrames % 4 == 2,
+                    let coarse = proc.rgbdPyramid.last
+                {
+                    let ranked = relocalizationKeyframes.map { keyframe in
+                        (
+                            keyframe,
+                            Tracker.projectiveScore(
+                                current: coarse, model: model, candidate: keyframe.pose)
+                        )
+                    }.sorted { $0.1 > $1.1 }
+                    for (keyframe, score) in ranked.prefix(2) where score >= 0.05 {
+                        let candidate = Tracker.alignProjective(
+                            current: proc.rgbdPyramid, previous: [keyframe.coarse],
+                            previousPose: keyframe.pose, model: model,
+                            initial: keyframe.pose, gate: 0.15)
+                        if candidate.ok {
+                            r = candidate
+                            didRelocalizeCurrentFrame = true
+                            break
+                        }
+                    }
+                }
+                var usedVoxelFallback = false
+                if !r.ok {
+                    let fallback = Tracker.align(
+                        points: proc.trackPoints, normals: proc.trackNormals,
+                        model: model, initial: pose, maxPoints: 2500)
+                    if fallback.ok {
+                        let relative = simd_inverse(pose) * fallback.pose
+                        let correction = logSE3(relative)
+                        let translation = Float(
+                            (correction[3] * correction[3] + correction[4] * correction[4]
+                                + correction[5] * correction[5]).squareRoot())
+                        r = Tracker.Result(
+                            pose: fallback.pose, inlierRatio: fallback.inlierRatio,
+                            rmse: fallback.rmse, ok: true,
+                            fusionAllowed: fallback.inlierRatio > 0.5
+                                && fallback.rmse < 0.015 && translation < 0.10)
+                        usedVoxelFallback = true
+                    }
+                }
                 inlier = r.inlierRatio
                 residualRMS = r.rmse
                 minimumEigenvalue = r.smallestEigenvalue
@@ -1430,7 +1554,12 @@ final class MappingPipeline: @unchecked Sendable {
                 if r.ok {
                     pose = r.pose
                     poseEstimateValid = true
-                    fusionAllowed = r.fusionAllowed
+                    if didRelocalizeCurrentFrame {
+                        recoveryFramesRemaining = 2
+                    } else if recoveryFramesRemaining > 0 {
+                        recoveryFramesRemaining -= 1
+                    }
+                    fusionAllowed = r.fusionAllowed && recoveryFramesRemaining == 0
                     lostFrames = 0
                     if fusionAllowed {
                         if let organizedSamples {
@@ -1439,23 +1568,36 @@ final class MappingPipeline: @unchecked Sendable {
                                 pose: pose)
                         }
                     } else {
-                        state = "pose tracked; fusion gated"
+                        state =
+                            didRelocalizeCurrentFrame
+                            ? "relocalized; display saved, model validation 1/3"
+                            : (recoveryFramesRemaining > 0
+                                ? "display saved; model validation \(3 - recoveryFramesRemaining)/3"
+                                : (usedVoxelFallback
+                                    ? "voxel fallback; display saved, model gated"
+                                    : "display saved; model fusion gated"))
                     }
                     previousRGBD = proc.rgbdPyramid
                     previousRGBDPose = pose
-                    predictionSigma = min(
-                        0.10,
-                        max(
-                            0.005,
-                            0.9 * predictionSigma
-                                + 0.1 * r.predictionTranslationError))
+                    if !didRelocalizeCurrentFrame {
+                        predictionSigma = min(
+                            0.10,
+                            max(
+                                0.005,
+                                0.9 * predictionSigma
+                                    + 0.1 * r.predictionTranslationError))
+                    }
+                    if fusionAllowed {
+                        appendRelocalizationKeyframe(
+                            pose: pose, pyramid: proc.rgbdPyramid,
+                            to: &relocalizationKeyframes)
+                    }
                 } else {
-                    pose = predictedPose
                     lostFrames += 1
                     lost = true
                     state =
                         lostFrames > 15
-                        ? "LOST - point back at a mapped area, or press R"
+                        ? "LOST - searching mapped keyframes; point back at a mapped area"
                         : "tracking weak…"
                 }
             } else {
@@ -1475,17 +1617,26 @@ final class MappingPipeline: @unchecked Sendable {
                     lost = true
                     state =
                         lostFrames > 15
-                        ? "LOST - point back at a mapped area, or press R"
+                        ? "LOST - searching mapped keyframes; point back at a mapped area"
                         : "tracking weak…"
                 }
             }
 
             if poseEstimateValid {
-                previousMotionPose = poseBeforeFrame
-                previousMotionTime = lastMotionTime
-                lastMotionTime = currentMotionTime
+                if didRelocalizeCurrentFrame {
+                    previousMotionPose = nil
+                    previousMotionTime = nil
+                    lastMotionTime = currentMotionTime
+                } else {
+                    previousMotionPose = poseBeforeFrame
+                    previousMotionTime = lastMotionTime
+                    lastMotionTime = currentMotionTime
+                }
             }
-            if !lost && fusionAllowed {
+            // The display map records every accepted pose. The stricter
+            // fusion gate only controls the tracking model, so a valid pose
+            // is not silently discarded from the saved/main grid.
+            if !lost && poseEstimateValid {
                 map.insert(proc.live, pose: pose)
             }
             if !lost {

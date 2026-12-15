@@ -5,7 +5,7 @@
             "request": "launch",
             "args": [],
             "env": {
-                "LIBFREENECT2_PIPELINE": "cl"
+                "LIBFREENECT2_PIPELINE": "metal"
             },
             "cwd": "${workspaceFolder:PointCloud}",
             "name": "Debug PointCloud (CL)",
@@ -17,11 +17,11 @@
             "type": "swift",
             "request": "launch",
             "env": {
-                "LIBFREENECT2_PIPELINE": "cl"
+                "LIBFREENECT2_PIPELINE": "metal"
             },
             "args": [
                 "--seconds",
-                "5",
+                "120",
                 "--output",
                 "${workspaceFolder:PointCloud}/frames"
             ],
@@ -40,6 +40,26 @@
             "target": "PointCloud",
             "configuration": "debug",
             "preLaunchTask": "swift: Build Debug PointCloud"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:PointCloud}",
+            "name": "Debug LiveMap",
+            "target": "LiveMap",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug LiveMap"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:PointCloud}",
+            "name": "Release LiveMap",
+            "target": "LiveMap",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release LiveMap"
         }
     ]
 }

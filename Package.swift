@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "PointCloud",
+    platforms: [.macOS(.v14)],
     products: [
         .executable(name: "PointCloud", targets: ["PointCloud"])
     ],
@@ -27,6 +28,11 @@ let package = Package(
 
         .executableTarget(
             name: "PointCloud",
+            dependencies: ["CKinect2Bridge"]
+        ),
+
+        .executableTarget(
+            name: "LiveMap",
             dependencies: ["CKinect2Bridge"]
         ),
 

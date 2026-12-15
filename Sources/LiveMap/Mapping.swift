@@ -1288,6 +1288,9 @@ final class MappingPipeline: @unchecked Sendable {
         var droppedFrames: UInt64 = 0
         var recordingDrops: UInt64 = 0
         var mapPoints = 0
+        var tsdfBlocks = 0
+        var tsdfSurfacePoints = 0
+        var tsdfBlockOverflows: UInt64 = 0
         var modelVoxels = 0
         var state = "starting…"
     }
@@ -1296,6 +1299,7 @@ final class MappingPipeline: @unchecked Sendable {
     let map: DisplayMap
     let trajectory: TrajectoryBuffer
     let recorder: RGBDRecorder?
+    let tsdf: MetalTSDF?
     private let model = TrackModel(voxel: 0.025)
 
     private let lock = NSLock()
@@ -1306,12 +1310,13 @@ final class MappingPipeline: @unchecked Sendable {
 
     init(
         source: FrameSource, map: DisplayMap, trajectory: TrajectoryBuffer,
-        recorder: RGBDRecorder? = nil
+        recorder: RGBDRecorder? = nil, tsdf: MetalTSDF? = nil
     ) {
         self.source = source
         self.map = map
         self.trajectory = trajectory
         self.recorder = recorder
+        self.tsdf = tsdf
     }
 
     func start() {
@@ -1392,6 +1397,7 @@ final class MappingPipeline: @unchecked Sendable {
                 model.reset()
                 map.reset()
                 trajectory.reset()
+                tsdf?.reset()
                 source.restart()
                 pose = .identity
                 lostFrames = 0
@@ -1633,6 +1639,17 @@ final class MappingPipeline: @unchecked Sendable {
                     lastMotionTime = currentMotionTime
                 }
             }
+            if !lost, fusionAllowed, let tsdf, let organized = frame.organized,
+                let finest = proc.rgbdPyramid.first
+            {
+                if !tsdf.integrate(
+                    depth: finest.depthMeters, rgba: organized.rgba,
+                    width: finest.width, height: finest.height,
+                    intrinsics: organized.intrinsics, cameraToWorld: pose)
+                {
+                    state = "tracking; TSDF GPU update failed"
+                }
+            }
             // The display map records every accepted pose. The stricter
             // fusion gate only controls the tracking model, so a valid pose
             // is not silently discarded from the saved/main grid.
@@ -1655,7 +1672,11 @@ final class MappingPipeline: @unchecked Sendable {
                 fusionAllowed: fusionAllowed, poseCovariance: poseCovariance,
                 sequence: sequence, droppedFrames: droppedFrames,
                 recordingDrops: recorder?.droppedFrames ?? 0,
-                mapPoints: map.publishedCount, modelVoxels: model.count, state: state)
+                mapPoints: map.publishedCount,
+                tsdfBlocks: tsdf?.blockCount ?? 0,
+                tsdfSurfacePoints: tsdf?.surfacePointCount ?? 0,
+                tsdfBlockOverflows: tsdf?.droppedBlockCount ?? 0,
+                modelVoxels: model.count, state: state)
             lock.unlock()
         }
     }
@@ -1667,7 +1688,11 @@ final class MappingPipeline: @unchecked Sendable {
             .appendingPathComponent("live_map_\(f.string(from: Date())).ply")
         let msg: String
         do {
-            try map.save(to: url)
+            if let tsdf, tsdf.surfacePointCount > 0 {
+                try tsdf.saveSurface(to: url)
+            } else {
+                try map.save(to: url)
+            }
             msg = "saved \(url.lastPathComponent)"
         } catch {
             msg = "save failed: \(error.localizedDescription)"

@@ -104,9 +104,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let depthState: MTLDepthStencilState
     private let pipeline: MappingPipeline
     private var liveBuffers: [MTLBuffer]
+    private var tsdfSurfaceBuffers: [MTLBuffer]
     private var frameIndex = 0
     private let inflight = DispatchSemaphore(value: 3)
     private let liveCapacity = 512 * 424
+    var showLegacyMap = false
 
     /// Camera frame is x-right, y-down, z-forward. Rotating 180° about X shows it y-up.
     private let display = Mat4(
@@ -152,6 +154,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             device.makeBuffer(length: bytes, options: .storageModeShared)
         }
         guard liveBuffers.count == 3 else { throw SetupError(message: "live buffers") }
+        tsdfSurfaceBuffers = (0..<3).compactMap { _ in
+            device.makeBuffer(
+                length: MetalTSDF.maxSurfacePoints * MemoryLayout<MapVertex>.stride,
+                options: .storageModeShared)
+        }
+        guard tsdfSurfaceBuffers.count == 3 else {
+            throw SetupError(message: "TSDF surface buffers")
+        }
         super.init()
     }
 
@@ -170,8 +180,13 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // Latest live frame → this frame's private buffer.
         let snap = pipeline.snapshot()
-        let liveBuf = liveBuffers[frameIndex]
+        let ringIndex = frameIndex
+        let liveBuf = liveBuffers[ringIndex]
         frameIndex = (frameIndex + 1) % liveBuffers.count
+        let tsdfSurfaceBuffer = tsdfSurfaceBuffers[ringIndex]
+        let tsdfSurfaceCount =
+            pipeline.tsdf?.copySurface(
+                to: tsdfSurfaceBuffer, capacity: MetalTSDF.maxSurfacePoints) ?? 0
         let liveCount = min(snap.live.count, liveCapacity)
         if liveCount > 0 {
             snap.live.withUnsafeBytes { src in
@@ -192,10 +207,18 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         enc.setDepthStencilState(depthState)
 
-        // Accumulated map.
+        // Fused TSDF surface, with the original first-point map as fallback/debug view.
         enc.setRenderPipelineState(pointPipeline)
         let mapCount = pipeline.map.publishedCount
-        if mapCount > 0 {
+        if tsdfSurfaceCount > 0 {
+            var u = Uniforms(
+                viewProj: vp, model: display, tint: .zero,
+                pointSize: 5 * scale, tintMix: 0)
+            enc.setVertexBuffer(tsdfSurfaceBuffer, offset: 0, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .point, vertexStart: 0, vertexCount: tsdfSurfaceCount)
+        }
+        if (tsdfSurfaceCount == 0 || showLegacyMap) && mapCount > 0 {
             var u = Uniforms(
                 viewProj: vp, model: display, tint: .zero,
                 pointSize: 5 * scale, tintMix: 0)

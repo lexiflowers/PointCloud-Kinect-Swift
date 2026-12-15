@@ -43,4 +43,20 @@ uses a bounded asynchronous queue; any frames it cannot record are reported in
 the HUD rather than delaying tracking. Existing point-cloud replay remains
 available with `--replay <directory>`.
 
+LiveMap fuses accepted depth frames into a bounded sparse TSDF on the Metal GPU.
+The first implementation uses CPU-managed 8³ voxel blocks (1 cm voxels, 4 cm
+truncation, capped integration weights), fuses registered RGB into near-surface
+voxels, and renders the extracted colored zero-band surface as points. `M`
+toggles the legacy append-only point map for comparison. The colored TSDF surface
+is written by the normal map-save action. This is a point-surface preview, not a
+triangle mesh; block allocation and tracking remain CPU-side, and GPU integration
+currently waits synchronously for each frame.
+
+Run the headless Metal smoke test to compile the kernels and fuse a synthetic
+plane (requires a Metal-capable Mac):
+
+```text
+swift run -c release LiveMap --validate-tsdf
+```
+
 Example use in `.vscode/launch.json`.

@@ -14,6 +14,7 @@ struct Options {
     var replay: URL?
     var rgbdReplay: URL?
     var record: URL?
+    var validateTSDF = false
     var fps: Double = 15
     var displayVoxel: Float = 0.015
 
@@ -23,6 +24,8 @@ struct Options {
         var i = 0
         while i < a.count {
             switch a[i] {
+            case "--validate-tsdf":
+                o.validateTSDF = true
             case "--replay" where i + 1 < a.count:
                 i += 1
                 o.replay = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
@@ -92,6 +95,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fail("Metal is not available on this Mac.")
         }
         let opts = Options.parse()
+        if opts.validateTSDF {
+            guard let tsdf = MetalTSDF(device: device) else {
+                fputs("Metal TSDF pipeline initialization failed.\n", stderr)
+                exit(1)
+            }
+            let width = 512
+            let height = 424
+            let depth = [Float](repeating: 1, count: width * height)
+            var rgba = [UInt8](repeating: 0, count: width * height * 4)
+            for pixel in 0..<(width * height) {
+                rgba[pixel * 4] = 240
+                rgba[pixel * 4 + 1] = 40
+                rgba[pixel * 4 + 2] = 20
+                rgba[pixel * 4 + 3] = 255
+            }
+            let intrinsics = CameraIntrinsics(fx: 365, fy: 365, cx: 255.5, cy: 211.5)
+            guard
+                tsdf.integrate(
+                    depth: depth, rgba: rgba, width: width, height: height,
+                    intrinsics: intrinsics, cameraToWorld: .identity),
+                tsdf.surfacePointCount > 0,
+                let color = tsdf.firstSurfaceColor(),
+                (color & 0xFF) >= 200,
+                ((color >> 8) & 0xFF) <= 80,
+                ((color >> 16) & 0xFF) <= 60
+            else {
+                fputs("Metal TSDF synthetic colored-plane integration failed.\n", stderr)
+                exit(1)
+            }
+            print(
+                "Metal TSDF validation passed: \(tsdf.blockCount) blocks, \(tsdf.surfacePointCount) colored surface points."
+            )
+            exit(0)
+        }
 
         let source: FrameSource
         if let dir = opts.rgbdReplay {
@@ -127,13 +164,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recorder = nil
         }
 
+        guard let tsdf = MetalTSDF(device: device) else {
+            fail("Could not initialize the Metal TSDF pipeline.")
+        }
         guard let map = DisplayMap(device: device, capacity: 6_000_000, voxel: opts.displayVoxel),
             let traj = TrajectoryBuffer(device: device, capacity: 500_000)
         else {
             fail("Could not allocate GPU buffers.")
         }
         pipeline = MappingPipeline(
-            source: source, map: map, trajectory: traj, recorder: recorder)
+            source: source, map: map, trajectory: traj, recorder: recorder, tsdf: tsdf)
 
         let rect = NSRect(x: 0, y: 0, width: 1280, height: 800)
         window = NSWindow(
@@ -193,6 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "r": pipeline.requestReset()
         case "s": pipeline.requestSave()
         case "f": renderer.camera.follow.toggle()
+        case "m": renderer.showLegacyMap.toggle()
         default: break
         }
     }
@@ -205,9 +246,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                \(String(format: "%4.1f fps   %5.1f ms/frame   inliers %3.0f%%   map %d pts   model %d voxels",
                    st.fps, st.processMs, st.inlierRatio * 100, st.mapPoints, st.modelVoxels))
              ICP RMS: \(String(format: "%5.1f mm", st.residualRMS * 1000))   Hessian λmin/λmax: \(String(format: "%.3g", st.hessianConditionRatio))   fusion: \(st.fusionAllowed ? "on" : "gated")
+             TSDF: \(st.tsdfBlocks) blocks · \(st.tsdfSurfacePoints) surface pts · \(st.tsdfBlockOverflows) block overflows
              sensor sequence: \(st.sequence)   skipped: \(st.droppedFrames)   recording drops: \(st.recordingDrops)
              follow: \(renderer.camera.follow ? "on" : "off")
-             drag orbit · right-drag pan · scroll/pinch zoom · F follow · R reset · S save PLY
+             drag orbit · right-drag pan · scroll/pinch zoom · F follow · M legacy map · R reset · S save PLY
             """
     }
 

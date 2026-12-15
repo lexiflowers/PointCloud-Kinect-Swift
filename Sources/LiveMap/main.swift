@@ -4,6 +4,7 @@
 //   swift run -c release LiveMap --replay ~/captures # replay frame_*.ply at 15 fps
 //   swift run -c release LiveMap --record ~/rgbd-run # record organized RGB-D PNGs
 //   swift run -c release LiveMap --rgbd-replay ~/rgbd-run
+//   swift run -c release LiveMap --xfeat-model Artifacts/XFeat.mlpackage --vision-flow
 //
 // Controls: drag = orbit · right-drag = pan · scroll/pinch = zoom
 //           F = follow camera · R = reset map · S = save map as PLY
@@ -15,6 +16,9 @@ struct Options {
     var rgbdReplay: URL?
     var record: URL?
     var validateTSDF = false
+    var validateVisionFlow = false
+    var xfeatModel: URL?
+    var visionFlow = false
     var fps: Double = 15
     var displayVoxel: Float = 0.015
 
@@ -26,6 +30,13 @@ struct Options {
             switch a[i] {
             case "--validate-tsdf":
                 o.validateTSDF = true
+            case "--validate-vision-flow":
+                o.validateVisionFlow = true
+            case "--xfeat-model" where i + 1 < a.count:
+                i += 1
+                o.xfeatModel = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
+            case "--vision-flow":
+                o.visionFlow = true
             case "--replay" where i + 1 < a.count:
                 i += 1
                 o.replay = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
@@ -95,6 +106,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fail("Metal is not available on this Mac.")
         }
         let opts = Options.parse()
+        if opts.validateVisionFlow {
+            let width = 512
+            let height = 424
+            var previousRGBA = [UInt8](repeating: 255, count: width * height * 4)
+            var currentRGBA = [UInt8](repeating: 255, count: width * height * 4)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let tile = ((x / 8) &* 73) ^ ((y / 8) &* 151) ^ ((x / 32) &* (y / 24))
+                    let value = UInt8(truncatingIfNeeded: tile &* 37)
+                    let source = (y * width + x) * 4
+                    previousRGBA[source] = value
+                    previousRGBA[source + 1] = value
+                    previousRGBA[source + 2] = value
+                    let targetX = x + 4
+                    let targetY = y + 2
+                    if targetX < width, targetY < height {
+                        let target = (targetY * width + targetX) * 4
+                        currentRGBA[target] = value
+                        currentRGBA[target + 1] = value
+                        currentRGBA[target + 2] = value
+                    }
+                }
+            }
+            let depth = [Float](repeating: 1, count: width * height)
+            let intrinsics = CameraIntrinsics(fx: 365, fy: 365, cx: 255.5, cy: 211.5)
+            let previous = OrganizedRGBDFrame(
+                width: width, height: height, depthMeters: depth, rgba: previousRGBA,
+                intrinsics: intrinsics, timestamp: 0, sequence: 0)
+            let current = OrganizedRGBDFrame(
+                width: width, height: height, depthMeters: depth, rgba: currentRGBA,
+                intrinsics: intrinsics, timestamp: 1, sequence: 1)
+            do {
+                let samples = try VisionFlowWorker.calculate(previous: previous, current: current)
+                let depthView = FeatureDepthView(
+                    width: width, height: height, fx: intrinsics.fx, fy: intrinsics.fy,
+                    cx: intrinsics.cx, cy: intrinsics.cy, depth: depth)
+                guard samples.count >= 100,
+                    let estimate = estimateVisionFlowPose(
+                        samples: samples, currentDepth: depthView, referenceDepth: depthView),
+                    estimate.inliers >= 10
+                else {
+                    fputs(
+                        "Vision optical-flow validation could not recover the synthetic translation.\n",
+                        stderr)
+                    exit(1)
+                }
+                let featureCount = 16
+                var currentKeypoints: [SIMD2<Float>] = []
+                var referenceKeypoints: [SIMD2<Float>] = []
+                var descriptors = [Float](repeating: 0, count: featureCount * 64)
+                for index in 0..<featureCount {
+                    let point = SIMD2<Float>(
+                        Float(80 + (index % 4) * 80), Float(70 + (index / 4) * 70))
+                    currentKeypoints.append(point)
+                    referenceKeypoints.append(point + SIMD2(7.3, 0))
+                    descriptors[index * 64 + index] = 1
+                }
+                let currentFeatures = XFeatFeatures(
+                    keypoints: currentKeypoints, scores: [Float](repeating: 1, count: featureCount),
+                    descriptors: descriptors)
+                let referenceFeatures = XFeatFeatures(
+                    keypoints: referenceKeypoints,
+                    scores: [Float](repeating: 1, count: featureCount),
+                    descriptors: descriptors)
+                guard
+                    let featureEstimate = estimateFeaturePose(
+                        current: currentFeatures, currentDepth: depthView,
+                        reference: referenceFeatures, referenceDepth: depthView),
+                    featureEstimate.inliers >= 10,
+                    abs(featureEstimate.currentCameraToReferenceCamera.translation3.x - 0.019)
+                        < 0.005
+                else {
+                    fputs("XFeat descriptor/depth RANSAC validation failed.\n", stderr)
+                    exit(1)
+                }
+                print(
+                    "Vision flow passed: \(samples.count) samples, \(estimate.inliers) 3D inliers; XFeat RANSAC passed: \(featureEstimate.inliers) inliers."
+                )
+                exit(0)
+            } catch {
+                fputs(
+                    "Vision optical-flow validation failed: \(error.localizedDescription)\n", stderr
+                )
+                exit(1)
+            }
+        }
         if opts.validateTSDF {
             guard let tsdf = MetalTSDF(device: device) else {
                 fputs("Metal TSDF pipeline initialization failed.\n", stderr)
@@ -167,13 +264,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let tsdf = MetalTSDF(device: device) else {
             fail("Could not initialize the Metal TSDF pipeline.")
         }
+        let xfeatWorker: XFeatWorker?
+        if let modelURL = opts.xfeatModel {
+            do {
+                xfeatWorker = try XFeatWorker(modelURL: modelURL)
+            } catch {
+                fail("Could not load XFeat Core ML model: \(error.localizedDescription)")
+            }
+        } else {
+            xfeatWorker = nil
+        }
+        let visionFlowWorker = opts.visionFlow ? VisionFlowWorker() : nil
         guard let map = DisplayMap(device: device, capacity: 6_000_000, voxel: opts.displayVoxel),
             let traj = TrajectoryBuffer(device: device, capacity: 500_000)
         else {
             fail("Could not allocate GPU buffers.")
         }
         pipeline = MappingPipeline(
-            source: source, map: map, trajectory: traj, recorder: recorder, tsdf: tsdf)
+            source: source, map: map, trajectory: traj, recorder: recorder, tsdf: tsdf,
+            xfeatWorker: xfeatWorker, visionFlowWorker: visionFlowWorker)
 
         let rect = NSRect(x: 0, y: 0, width: 1280, height: 800)
         window = NSWindow(
@@ -247,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    st.fps, st.processMs, st.inlierRatio * 100, st.mapPoints, st.modelVoxels))
              ICP RMS: \(String(format: "%5.1f mm", st.residualRMS * 1000))   Hessian λmin/λmax: \(String(format: "%.3g", st.hessianConditionRatio))   fusion: \(st.fusionAllowed ? "on" : "gated")
              TSDF: \(st.tsdfBlocks) blocks · \(st.tsdfSurfacePoints) surface pts · \(st.tsdfBlockOverflows) block overflows
+             visual assist: \(st.visualAssist) · RANSAC inliers: \(st.visualInliers)
              sensor sequence: \(st.sequence)   skipped: \(st.droppedFrames)   recording drops: \(st.recordingDrops)
              follow: \(renderer.camera.follow ? "on" : "off")
              drag orbit · right-drag pan · scroll/pinch zoom · F follow · M legacy map · R reset · S save PLY

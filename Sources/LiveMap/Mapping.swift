@@ -1270,8 +1270,23 @@ struct LiveSnapshot {
 }
 
 private struct RelocalizationKeyframe {
+    var id: Int
     var pose: Mat4
     var coarse: RGBDPyramidLevel
+    var depth: FeatureDepthView
+    var features: XFeatFeatures?
+}
+
+private struct FeatureProbeFrame {
+    var pyramid: [RGBDPyramidLevel]
+    var depth: FeatureDepthView
+}
+
+private struct FlowProbeFrame {
+    var pyramid: [RGBDPyramidLevel]
+    var previousDepth: FeatureDepthView
+    var currentDepth: FeatureDepthView
+    var previousPose: Mat4
 }
 
 final class MappingPipeline: @unchecked Sendable {
@@ -1291,6 +1306,8 @@ final class MappingPipeline: @unchecked Sendable {
         var tsdfBlocks = 0
         var tsdfSurfacePoints = 0
         var tsdfBlockOverflows: UInt64 = 0
+        var visualInliers = 0
+        var visualAssist = "off"
         var modelVoxels = 0
         var state = "starting…"
     }
@@ -1300,6 +1317,8 @@ final class MappingPipeline: @unchecked Sendable {
     let trajectory: TrajectoryBuffer
     let recorder: RGBDRecorder?
     let tsdf: MetalTSDF?
+    let xfeatWorker: XFeatWorker?
+    let visionFlowWorker: VisionFlowWorker?
     private let model = TrackModel(voxel: 0.025)
 
     private let lock = NSLock()
@@ -1310,13 +1329,16 @@ final class MappingPipeline: @unchecked Sendable {
 
     init(
         source: FrameSource, map: DisplayMap, trajectory: TrajectoryBuffer,
-        recorder: RGBDRecorder? = nil, tsdf: MetalTSDF? = nil
+        recorder: RGBDRecorder? = nil, tsdf: MetalTSDF? = nil,
+        xfeatWorker: XFeatWorker? = nil, visionFlowWorker: VisionFlowWorker? = nil
     ) {
         self.source = source
         self.map = map
         self.trajectory = trajectory
         self.recorder = recorder
         self.tsdf = tsdf
+        self.xfeatWorker = xfeatWorker
+        self.visionFlowWorker = visionFlowWorker
     }
 
     func start() {
@@ -1351,9 +1373,11 @@ final class MappingPipeline: @unchecked Sendable {
 
     private func appendRelocalizationKeyframe(
         pose: Mat4, pyramid: [RGBDPyramidLevel],
+        frame: OrganizedRGBDFrame?, nextID: inout Int,
+        worker: XFeatWorker?,
         to keyframes: inout [RelocalizationKeyframe]
     ) {
-        guard let coarse = pyramid.last else { return }
+        guard let coarse = pyramid.last, let full = pyramid.first else { return }
         if let last = keyframes.last {
             let delta = logSE3(simd_inverse(last.pose) * pose)
             let rotation =
@@ -1364,7 +1388,17 @@ final class MappingPipeline: @unchecked Sendable {
                 + delta[5] * delta[5]).squareRoot()
             guard translation >= 0.30 || rotation >= 15 * Double.pi / 180 else { return }
         }
-        keyframes.append(RelocalizationKeyframe(pose: pose, coarse: coarse))
+        let id = nextID
+        nextID += 1
+        keyframes.append(
+            RelocalizationKeyframe(
+                id: id, pose: pose, coarse: coarse,
+                depth: FeatureDepthView(full), features: nil))
+        if let frame {
+            _ = worker?.submit(
+                rgba: frame.rgba, width: frame.width, height: frame.height,
+                tag: .keyframe(id))
+        }
         if keyframes.count > 24 { keyframes.remove(at: 1) }  // preserve the origin view
     }
 
@@ -1381,9 +1415,18 @@ final class MappingPipeline: @unchecked Sendable {
         var previousRGBD: [RGBDPyramidLevel]?
         var previousRGBDPose = Mat4.identity
         var relocalizationKeyframes: [RelocalizationKeyframe] = []
+        var nextKeyframeID = 0
+        var visualFrameID: UInt64 = 0
+        var featureProbeFrames: [UInt64: FeatureProbeFrame] = [:]
+        var flowProbeFrames: [UInt64: FlowProbeFrame] = [:]
+        var previousFlowFrame: OrganizedRGBDFrame?
+        var previousFlowDepth: FeatureDepthView?
+        var previousFlowPose = Mat4.identity
         var recoveryFramesRemaining = 0
         var predictionSigma: Float = 0.03
         var fps = 0.0
+        var lastVisualAssist = "off"
+        var lastVisualInliers = 0
 
         while true {
             lock.lock()
@@ -1410,8 +1453,15 @@ final class MappingPipeline: @unchecked Sendable {
                 previousRGBD = nil
                 previousRGBDPose = .identity
                 relocalizationKeyframes.removeAll(keepingCapacity: true)
+                featureProbeFrames.removeAll(keepingCapacity: true)
+                flowProbeFrames.removeAll(keepingCapacity: true)
+                previousFlowFrame = nil
+                previousFlowDepth = nil
+                previousFlowPose = .identity
                 recoveryFramesRemaining = 0
                 predictionSigma = 0.03
+                lastVisualAssist = "off"
+                lastVisualInliers = 0
                 lock.lock()
                 snap.note = "map reset"
                 lock.unlock()
@@ -1437,6 +1487,108 @@ final class MappingPipeline: @unchecked Sendable {
             lastFrame = t0
 
             let proc = FrameProcessor.process(frame)
+            visualFrameID &+= 1
+            var visualSeed: Mat4?
+            var visualInliers = lastVisualInliers
+            var visualAssist = lastVisualAssist
+
+            for completion in xfeatWorker?.takeCompletions() ?? [] {
+                switch completion.tag {
+                case .keyframe(let id):
+                    guard let features = completion.features else { continue }
+                    if let index = relocalizationKeyframes.firstIndex(where: { $0.id == id }) {
+                        relocalizationKeyframes[index].features = features
+                    }
+                case .probe(let id):
+                    guard let probe = featureProbeFrames.removeValue(forKey: id) else { continue }
+                    guard let features = completion.features,
+                        lostFrames >= 10,
+                        visualFrameID >= id,
+                        visualFrameID - id <= 3
+                    else { continue }
+                    var best: (keyframe: RelocalizationKeyframe, estimate: FeaturePoseEstimate)?
+                    for keyframe in relocalizationKeyframes.reversed() {
+                        guard let keyframeFeatures = keyframe.features,
+                            let estimate = estimateFeaturePose(
+                                current: features, currentDepth: probe.depth,
+                                reference: keyframeFeatures, referenceDepth: keyframe.depth)
+                        else { continue }
+                        if best == nil || estimate.inliers > best!.estimate.inliers {
+                            best = (keyframe, estimate)
+                        }
+                    }
+                    if let best {
+                        let recoveredPose =
+                            best.keyframe.pose
+                            * best.estimate.currentCameraToReferenceCamera
+                        if visualSeed == nil || best.estimate.inliers > visualInliers {
+                            visualSeed = recoveredPose
+                            visualInliers = best.estimate.inliers
+                            visualAssist = "XFeat"
+                            pose = recoveredPose
+                            previousRGBD = probe.pyramid
+                            previousRGBDPose = recoveredPose
+                            recoveryFramesRemaining = 2
+                            lostFrames = 0
+                            previousMotionPose = nil
+                            previousMotionTime = nil
+                            lastMotionTime = nil
+                        }
+                    }
+                }
+            }
+
+            for completion in visionFlowWorker?.takeCompletions() ?? [] {
+                guard let probe = flowProbeFrames.removeValue(forKey: completion.frameID) else {
+                    continue
+                }
+                guard let samples = completion.samples,
+                    visualFrameID >= completion.frameID,
+                    visualFrameID - completion.frameID <= 1,
+                    let estimate = estimateVisionFlowPose(
+                        samples: samples, currentDepth: probe.currentDepth,
+                        referenceDepth: probe.previousDepth)
+                else { continue }
+                let flowPose = probe.previousPose * estimate.currentCameraToReferenceCamera
+                if visualSeed == nil || estimate.inliers > visualInliers {
+                    visualSeed = flowPose
+                    visualInliers = estimate.inliers
+                    visualAssist = "Vision flow"
+                    pose = flowPose
+                    previousRGBD = probe.pyramid
+                    previousRGBDPose = flowPose
+                    recoveryFramesRemaining = 2
+                    lostFrames = 0
+                    previousMotionPose = nil
+                    previousMotionTime = nil
+                    lastMotionTime = nil
+                }
+            }
+
+            if let organized = frame.organized,
+                let full = proc.rgbdPyramid.first,
+                let previousFrame = previousFlowFrame,
+                let previousDepth = previousFlowDepth,
+                let visionFlowWorker,
+                visionFlowWorker.submit(
+                    previous: previousFrame, current: organized, frameID: visualFrameID)
+            {
+                flowProbeFrames[visualFrameID] = FlowProbeFrame(
+                    pyramid: proc.rgbdPyramid, previousDepth: previousDepth,
+                    currentDepth: FeatureDepthView(full), previousPose: previousFlowPose)
+            }
+
+            if lostFrames >= 10, let organized = frame.organized,
+                let full = proc.rgbdPyramid.first,
+                let xfeatWorker,
+                xfeatWorker.submit(
+                    rgba: organized.rgba, width: organized.width, height: organized.height,
+                    tag: .probe(visualFrameID))
+            {
+                featureProbeFrames[visualFrameID] = FeatureProbeFrame(
+                    pyramid: proc.rgbdPyramid, depth: FeatureDepthView(full))
+            }
+
             let sequence = frame.organized?.sequence ?? 0
             if let current = frame.organized?.sequence, let previous = lastSequence {
                 let gap = current &- previous &- 1
@@ -1461,6 +1613,7 @@ final class MappingPipeline: @unchecked Sendable {
                     / Double(lastTimeForPose - olderTime)
                 predictedPose = pose * powerSE3(delta, min(intervalRatio, 3))
             }
+            if let visualSeed { predictedPose = visualSeed }
             let adaptiveGate = min(0.15, max(0.025, 3 * predictionSigma))
             let poseBeforeFrame = pose
             let organizedSamples = proc.rgbdPyramid.first.map { _ in
@@ -1479,6 +1632,7 @@ final class MappingPipeline: @unchecked Sendable {
             var didRelocalizeCurrentFrame = false
 
             if usableCount < 150 {
+                lostFrames += 1
                 state = "too few usable points (outside 0.5–4.0 m or featureless?)"
                 lost = true
             } else if model.isEmpty {
@@ -1488,11 +1642,10 @@ final class MappingPipeline: @unchecked Sendable {
                         pose: pose)
                     previousRGBD = proc.rgbdPyramid
                     previousRGBDPose = pose
-                    if let coarse = proc.rgbdPyramid.last {
-                        relocalizationKeyframes = [
-                            RelocalizationKeyframe(pose: pose, coarse: coarse)
-                        ]
-                    }
+                    appendRelocalizationKeyframe(
+                        pose: pose, pyramid: proc.rgbdPyramid, frame: frame.organized,
+                        nextID: &nextKeyframeID, worker: xfeatWorker,
+                        to: &relocalizationKeyframes)
                 } else {
                     model.integrate(
                         points: proc.trackPoints, normals: proc.trackNormals, pose: pose)
@@ -1595,7 +1748,8 @@ final class MappingPipeline: @unchecked Sendable {
                     }
                     if fusionAllowed {
                         appendRelocalizationKeyframe(
-                            pose: pose, pyramid: proc.rgbdPyramid,
+                            pose: pose, pyramid: proc.rgbdPyramid, frame: frame.organized,
+                            nextID: &nextKeyframeID, worker: xfeatWorker,
                             to: &relocalizationKeyframes)
                     }
                 } else {
@@ -1638,6 +1792,11 @@ final class MappingPipeline: @unchecked Sendable {
                     previousMotionTime = lastMotionTime
                     lastMotionTime = currentMotionTime
                 }
+                if let organized = frame.organized, let full = proc.rgbdPyramid.first {
+                    previousFlowFrame = organized
+                    previousFlowDepth = FeatureDepthView(full)
+                    previousFlowPose = pose
+                }
             }
             if !lost, fusionAllowed, let tsdf, let organized = frame.organized,
                 let finest = proc.rgbdPyramid.first
@@ -1661,6 +1820,8 @@ final class MappingPipeline: @unchecked Sendable {
             }
 
             let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+            lastVisualAssist = visualAssist
+            lastVisualInliers = visualInliers
             lock.lock()
             snap.pose = pose
             snap.live = proc.live
@@ -1676,6 +1837,7 @@ final class MappingPipeline: @unchecked Sendable {
                 tsdfBlocks: tsdf?.blockCount ?? 0,
                 tsdfSurfacePoints: tsdf?.surfacePointCount ?? 0,
                 tsdfBlockOverflows: tsdf?.droppedBlockCount ?? 0,
+                visualInliers: visualInliers, visualAssist: visualAssist,
                 modelVoxels: model.count, state: state)
             lock.unlock()
         }

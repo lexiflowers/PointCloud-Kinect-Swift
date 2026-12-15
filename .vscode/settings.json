@@ -1,0 +1,6 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "swift": true,
+        "/Users/felix/Code/PointCloud/.venv/bin/python": true
+    }
+}

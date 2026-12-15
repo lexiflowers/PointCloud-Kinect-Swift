@@ -59,4 +59,26 @@ plane (requires a Metal-capable Mac):
 swift run -c release LiveMap --validate-tsdf
 ```
 
+## Phase 4 visual recovery
+
+XFeat keyframe features are extracted asynchronously with Core ML using
+`.cpuAndNeuralEngine`; matching is mutual-nearest-neighbour, and matched pixels
+are lifted through depth and checked with 3D RANSAC before they can seed ICP.
+Keyframes follow the existing 0.3 m / 15° spacing. The model is not checked in;
+export the official XFeat weights to the fixed-shape model expected by LiveMap:
+
+```text
+python3 -m pip install torch coremltools
+python3 Tools/export_xfeat_coreml.py --output Artifacts/XFeat.mlpackage
+swift run -c release LiveMap --xfeat-model Artifacts/XFeat.mlpackage
+```
+
+Use `--vision-flow` to enable the optional low-accuracy Vision optical-flow
+worker. It allows one asynchronous request at a time; verified flow/depth
+correspondences can seed ICP, and late results are discarded. `--validate-vision-flow`
+runs a synthetic translated-image smoke test. `--validate-tsdf` remains available
+for the Metal fusion check. Core ML's `.cpuAndNeuralEngine` setting requests ANE
+use but does not guarantee every layer runs there; profile the exported model on
+the target Mac before treating it as an accelerator.
+
 Example use in `.vscode/launch.json`.

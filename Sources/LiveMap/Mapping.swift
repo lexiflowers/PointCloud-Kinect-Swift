@@ -48,6 +48,10 @@ struct ProcessedFrame {
 struct RGBDPyramidLevel {
     var width: Int
     var height: Int
+    var fx: Float
+    var fy: Float
+    var cx: Float
+    var cy: Float
     var depthMeters: [Float]
     var vertices: [SIMD3<Float>]
     var normals: [SIMD3<Float>]
@@ -64,9 +68,6 @@ enum FrameProcessor {
         maxZ: Float = 4.0,
         sampleStride: Int = 2
     ) -> ProcessedFrame {
-        let inputPoints: [SIMD3<Float>]
-        let inputColors: [UInt32]
-        let rgbdPyramid: [RGBDPyramidLevel]
         if let organized = f.organized,
             organized.width > 0, organized.height > 0,
             organized.depthMeters.count == organized.width * organized.height,
@@ -74,32 +75,46 @@ enum FrameProcessor {
             organized.intrinsics.fx > 0, organized.intrinsics.fy > 0
         {
             let depth = cleanDepth(organized)
-            rgbdPyramid = buildPyramid(organized, cleanedDepth: depth)
-            var points: [SIMD3<Float>] = []
-            var colors: [UInt32] = []
-            points.reserveCapacity(depth.count)
-            colors.reserveCapacity(depth.count)
-            for i in depth.indices where depth[i].isFinite {
-                let z = depth[i]
-                let row = i / organized.width
-                let column = i % organized.width
-                let x = (Float(column) - organized.intrinsics.cx) * z / organized.intrinsics.fx
-                let y = (Float(row) - organized.intrinsics.cy) * z / organized.intrinsics.fy
-                let color = i * 4
-                points.append(SIMD3<Float>(x, y, z))
-                colors.append(
-                    packRGB(
-                        organized.rgba[color], organized.rgba[color + 1],
-                        organized.rgba[color + 2]))
+            let pyramid = buildPyramid(organized, cleanedDepth: depth)
+            guard let finest = pyramid.first else {
+                return ProcessedFrame(
+                    trackPoints: [], trackNormals: [], live: [], rgbdPyramid: [])
             }
-            inputPoints = points
-            inputColors = colors
-        } else {
-            inputPoints = f.points
-            inputColors = f.colors
-            rgbdPyramid = []
+            var points: [SIMD3<Float>] = []
+            var normals: [SIMD3<Float>] = []
+            var live: [MapVertex] = []
+            points.reserveCapacity(finest.depthMeters.count / sampleStride)
+            normals.reserveCapacity(points.capacity)
+            live.reserveCapacity(finest.depthMeters.count / sampleStride)
+            var i = 0
+            while i < finest.depthMeters.count {
+                let z = finest.depthMeters[i]
+                if z.isFinite, z > minZ, z < maxZ {
+                    let p = finest.vertices[i]
+                    if abs(p.x) < 10, abs(p.y) < 10 {
+                        let c = i * 4
+                        live.append(
+                            MapVertex(
+                                p,
+                                packRGB(
+                                    organized.rgba[c], organized.rgba[c + 1], organized.rgba[c + 2])
+                            ))
+                        let n = finest.normals[i]
+                        if simd_length_squared(n) > 0.5 {
+                            points.append(p)
+                            normals.append(n)
+                        }
+                    }
+                }
+                i += sampleStride
+            }
+            return ProcessedFrame(
+                trackPoints: points, trackNormals: normals, live: live,
+                rgbdPyramid: pyramid)
         }
 
+        let inputPoints = f.points
+        let inputColors = f.colors
         let inv = 1 / voxel
         var index = [Int64: Int32](minimumCapacity: 16_384)
         var coords: [SIMD3<Int32>] = []
@@ -185,7 +200,7 @@ enum FrameProcessor {
             tn.append(n)
         }
         return ProcessedFrame(
-            trackPoints: tp, trackNormals: tn, live: live, rgbdPyramid: rgbdPyramid)
+            trackPoints: tp, trackNormals: tn, live: live, rgbdPyramid: [])
     }
 
     private static func buildPyramid(
@@ -255,7 +270,8 @@ enum FrameProcessor {
             }
             levels.append(
                 RGBDPyramidLevel(
-                    width: width, height: height, depthMeters: depth,
+                    width: width, height: height, fx: fx, fy: fy, cx: cx, cy: cy,
+                    depthMeters: depth,
                     vertices: vertices, normals: normals, intensity: intensity,
                     gradientX: gx, gradientY: gy))
             guard levelIndex < 2 else { break }
@@ -391,6 +407,12 @@ enum FrameProcessor {
 
 // MARK: - Tracking model (surfel-like voxel map used as the ICP target)
 
+struct ModelView {
+    var vertices: [SIMD3<Float>]
+    var normals: [SIMD3<Float>]
+    var depth: [Float]
+}
+
 final class TrackModel {
     private let inv: Float
     private var index: [Int64: Int32] = [:]
@@ -408,6 +430,47 @@ final class TrackModel {
 
     var isEmpty: Bool { pos.isEmpty }
     var count: Int { pos.count }
+
+    /// Project the world-space surfel map into a predicted camera view. A small
+    /// depth-dependent splat fills holes caused by the coarse voxel model.
+    func render(
+        cameraToWorld: Mat4, width: Int, height: Int,
+        fx: Float, fy: Float, cx: Float, cy: Float
+    ) -> ModelView {
+        let count = width * height
+        var view = ModelView(
+            vertices: [SIMD3<Float>](repeating: .zero, count: count),
+            normals: [SIMD3<Float>](repeating: .zero, count: count),
+            depth: [Float](repeating: .infinity, count: count))
+        let worldToCamera = simd_inverse(cameraToWorld)
+        let normalToCamera = worldToCamera.rotation3
+        for i in pos.indices {
+            let nWorld = nrm[i]
+            let normalLength = simd_length(nWorld)
+            guard normalLength > 1e-3 else { continue }
+            let pCamera = worldToCamera.apply(pos[i] / w[i])
+            guard pCamera.z > 0.25, pCamera.z < 6 else { continue }
+            let u = Int((fx * pCamera.x / pCamera.z + cx).rounded())
+            let v = Int((fy * pCamera.y / pCamera.z + cy).rounded())
+            guard u >= 0, u < width, v >= 0, v < height else { continue }
+            let normal = simd_normalize(normalToCamera * nWorld)
+            let radius = min(3, max(1, Int((fx * (0.0125 / pCamera.z)).rounded(.up))))
+            for dy in -radius...radius {
+                for dx in -radius...radius where dx * dx + dy * dy <= radius * radius {
+                    let x = u + dx
+                    let y = v + dy
+                    guard x >= 0, x < width, y >= 0, y < height else { continue }
+                    let index = y * width + x
+                    if pCamera.z < view.depth[index] {
+                        view.depth[index] = pCamera.z
+                        view.vertices[index] = pCamera
+                        view.normals[index] = normal
+                    }
+                }
+            }
+        }
+        return view
+    }
 
     func reset() {
         index.removeAll(keepingCapacity: true)
@@ -480,6 +543,20 @@ enum Tracker {
         var inlierRatio: Float
         var rmse: Float
         var ok: Bool
+        var fusionAllowed: Bool = false
+        var smallestEigenvalue: Float = 0
+        var predictionTranslationError: Float = 0
+        var predictionRotationError: Float = 0
+        var hessianConditionRatio: Float = 0
+        var covariance: [Double]? = nil
+    }
+
+    private struct Linearization {
+        var h = [Double](repeating: 0, count: 36)
+        var g = [Double](repeating: 0, count: 6)
+        var inliers = 0
+        var used = 0
+        var squaredResidual = 0.0
     }
 
     static func align(
@@ -565,6 +642,442 @@ enum Tracker {
             t.translation3.x.isFinite && t.translation3.y.isFinite && t.translation3.z.isFinite
         let ok = finite && ratio > 0.2 && jump < 0.3
         return Result(pose: ok ? t : initial, inlierRatio: ratio, rmse: rmse, ok: ok)
+    }
+
+    /// Projective coarse-to-fine RGB-D tracking against a rendered surfel model.
+    /// `previous` supplies the photometric keyframe term; `initial` is the
+    /// constant-velocity pose prediction and also fixes the model render view.
+    static func alignProjective(
+        current: [RGBDPyramidLevel], previous: [RGBDPyramidLevel]?,
+        previousPose: Mat4, model: TrackModel, initial: Mat4, gate: Float
+    ) -> Result {
+        guard current.count >= 3 else {
+            return Result(pose: initial, inlierRatio: 0, rmse: 0, ok: false)
+        }
+        let renderPose = initial
+        let iterations = [4, 5, 10]  // full, half, quarter resolution
+        var t = initial
+        let exposure =
+            previous.flatMap { levels -> (gain: Float, offset: Float)? in
+                guard let finest = levels.first else { return nil }
+                return estimateExposure(
+                    current: current[0], previous: finest,
+                    previousPose: previousPose, pose: initial)
+            } ?? (gain: 1, offset: 0)
+        if let previousCoarse = previous.flatMap({ $0.count > 2 ? $0[2] : nil }) {
+            t = rotationPrealign(
+                current: current[2], previous: previousCoarse,
+                previousPose: previousPose, pose: t,
+                gain: exposure.gain, offset: exposure.offset)
+        }
+        var finalLinearization = Linearization()
+        var finalLevel = current[0]
+        var finalGate = gate
+
+        for levelIndex in stride(from: 2, through: 0, by: -1) {
+            let level = current[levelIndex]
+            let view = model.render(
+                cameraToWorld: renderPose, width: level.width, height: level.height,
+                fx: level.fx, fy: level.fy, cx: level.cx, cy: level.cy)
+            let refLevel = previous.flatMap { $0.count > levelIndex ? $0[levelIndex] : nil }
+            let gradientThreshold = refLevel.map(strongGradientThreshold) ?? .infinity
+            let levelGate = gate * (levelIndex == 2 ? 2 : (levelIndex == 1 ? 1.5 : 1))
+            let maxGate: Float = levelIndex == 2 ? 0.20 : 0.15
+            let activeGate = min(levelGate, maxGate)
+
+            for _ in 0..<iterations[levelIndex] {
+                let linearization = linearize(
+                    current: level, previous: refLevel, previousPose: previousPose,
+                    gradientThreshold: gradientThreshold, view: view,
+                    renderPose: renderPose, pose: t, gate: activeGate,
+                    exposureGain: exposure.gain, exposureOffset: exposure.offset)
+                let minimum = levelIndex == 2 ? 30 : (levelIndex == 1 ? 60 : 100)
+                guard linearization.inliers >= minimum else {
+                    return Result(
+                        pose: initial,
+                        inlierRatio: Float(linearization.inliers)
+                            / Float(max(linearization.used, 1)),
+                        rmse: 0, ok: false)
+                }
+                var damped = linearization.h
+                for d in 0..<6 { damped[d * 6 + d] += 1e-7 }
+                guard let delta = solve6LDLT(damped, linearization.g.map { -$0 }) else {
+                    return Result(pose: initial, inlierRatio: 0, rmse: 0, ok: false)
+                }
+                guard delta.allSatisfy(\.isFinite) else {
+                    return Result(pose: initial, inlierRatio: 0, rmse: 0, ok: false)
+                }
+                var omega = SIMD3<Float>(Float(delta[0]), Float(delta[1]), Float(delta[2]))
+                var translation = SIMD3<Float>(Float(delta[3]), Float(delta[4]), Float(delta[5]))
+                let angle = simd_length(omega)
+                if angle > 0.30 { omega *= 0.30 / angle }
+                let shift = simd_length(translation)
+                if shift > 0.15 { translation *= 0.15 / shift }
+                let increment = expSE3(rotation: omega, translation: translation)
+                t = t * increment
+                t = Mat4(rotation: orthonormalize(t.rotation3), translation: t.translation3)
+                finalLinearization = linearization
+                finalLevel = level
+                finalGate = activeGate
+                if simd_length(omega) < 1e-4 && simd_length(translation) < 1e-4 { break }
+            }
+        }
+
+        let finalView = model.render(
+            cameraToWorld: renderPose, width: finalLevel.width, height: finalLevel.height,
+            fx: finalLevel.fx, fy: finalLevel.fy, cx: finalLevel.cx, cy: finalLevel.cy)
+        let finalReference = previous.flatMap { $0.count > 0 ? $0[0] : nil }
+        let threshold = finalReference.map(strongGradientThreshold) ?? .infinity
+        finalLinearization = linearize(
+            current: current[0], previous: finalReference, previousPose: previousPose,
+            gradientThreshold: threshold, view: finalView, renderPose: renderPose,
+            pose: t, gate: finalGate,
+            exposureGain: exposure.gain, exposureOffset: exposure.offset)
+
+        let ratio = Float(finalLinearization.inliers) / Float(max(finalLinearization.used, 1))
+        let rmse = Float(
+            (finalLinearization.squaredResidual / Double(max(finalLinearization.inliers, 1)))
+                .squareRoot())
+        let hessianScale = 1 / Double(max(finalLinearization.used, 1))
+        let eigenvalues = symmetricEigenvalues6(finalLinearization.h.map { $0 * hessianScale })
+        let smallest = Float(eigenvalues.first ?? 0)
+        let largest = Float(eigenvalues.last ?? 0)
+        let conditionRatio = largest > 0 ? smallest / largest : 0
+        let covariance = inverseSymmetric6(finalLinearization.h)
+        let correction = logSE3(simd_inverse(initial) * t)
+        let translationError = Float(
+            (correction[3] * correction[3] + correction[4] * correction[4]
+                + correction[5] * correction[5]).squareRoot())
+        let rotationError = Float(
+            (correction[0] * correction[0] + correction[1] * correction[1]
+                + correction[2] * correction[2]).squareRoot())
+        let finite = translationError.isFinite && rotationError.isFinite && rmse.isFinite
+        let bounded = translationError < max(0.25, 6 * gate) && rotationError < 0.5
+        let ok = finite && bounded && finalLinearization.inliers >= 100 && ratio > 0.2
+        let fusionAllowed =
+            ok && ratio > 0.5 && rmse < 0.015
+            && smallest > 1e-6 && conditionRatio > 1e-6
+            && covariance != nil
+            && translationError <= max(0.03, 3 * gate)
+            && rotationError <= max(0.02, 3 * gate / max(0.5, 2.0))
+        return Result(
+            pose: ok ? t : initial, inlierRatio: ratio, rmse: rmse, ok: ok,
+            fusionAllowed: fusionAllowed, smallestEigenvalue: smallest,
+            predictionTranslationError: translationError,
+            predictionRotationError: rotationError, hessianConditionRatio: conditionRatio,
+            covariance: covariance)
+    }
+
+    static func integrationSamples(
+        from level: RGBDPyramidLevel, stride: Int = 2
+    ) -> (points: [SIMD3<Float>], normals: [SIMD3<Float>]) {
+        var points: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        points.reserveCapacity(level.width * level.height / (stride * stride))
+        normals.reserveCapacity(points.capacity)
+        for row in Swift.stride(from: 1, to: level.height - 1, by: stride) {
+            for column in Swift.stride(from: 1, to: level.width - 1, by: stride) {
+                let i = row * level.width + column
+                let n = level.normals[i]
+                guard level.depthMeters[i].isFinite, simd_length_squared(n) > 0.5 else { continue }
+                points.append(level.vertices[i])
+                normals.append(n)
+            }
+        }
+        return (points, normals)
+    }
+
+    private static func linearize(
+        current: RGBDPyramidLevel, previous: RGBDPyramidLevel?, previousPose: Mat4,
+        gradientThreshold: Float, view: ModelView, renderPose: Mat4, pose: Mat4,
+        gate: Float, exposureGain: Float, exposureOffset: Float
+    ) -> Linearization {
+        var out = Linearization()
+        let worldToRender = simd_inverse(renderPose)
+        let renderToWorld = renderPose.rotation3
+        let previousWorldToCamera = simd_inverse(previousPose)
+        let worldToCurrent = simd_inverse(pose)
+        let poseRotation = pose.rotation3
+        var jacobian = [Double](repeating: 0, count: 6)
+        let geometryHuber: Double = 0.01
+        let photoHuber: Double = 0.05
+        let photoWeight: Double = 0.01
+        let normalCosine: Float = 0.8660254
+        let axes = [SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0), SIMD3<Float>(0, 0, 1)]
+
+        for i in current.depthMeters.indices where current.depthMeters[i].isFinite {
+            let p = current.vertices[i]
+            let worldPoint = pose.apply(p)
+            let renderPoint = worldToRender.apply(worldPoint)
+            guard renderPoint.z > 0.1 else { continue }
+            let u = Int((current.fx * renderPoint.x / renderPoint.z + current.cx).rounded())
+            let v = Int((current.fy * renderPoint.y / renderPoint.z + current.cy).rounded())
+            let sourceNormal = current.normals[i]
+            if simd_length_squared(sourceNormal) > 0.5 {
+                out.used += 1
+                if u >= 0, u < current.width, v >= 0, v < current.height {
+                    let targetIndex = v * current.width + u
+                    let targetDepth = view.depth[targetIndex]
+                    if targetDepth.isFinite {
+                        let targetNormalWorld = renderToWorld * view.normals[targetIndex]
+                        let targetPointWorld = renderPose.apply(view.vertices[targetIndex])
+                        let targetPointCurrent = worldToCurrent.apply(targetPointWorld)
+                        let targetNormalCurrent = simd_transpose(poseRotation) * targetNormalWorld
+                        let difference = p - targetPointCurrent
+                        if simd_length_squared(difference) <= gate * gate,
+                            simd_dot(sourceNormal, targetNormalCurrent) >= normalCosine
+                        {
+                            let residual = Double(simd_dot(targetNormalCurrent, difference))
+                            let rotationJacobian = simd_cross(p, targetNormalCurrent)
+                            jacobian[0] = Double(rotationJacobian.x)
+                            jacobian[1] = Double(rotationJacobian.y)
+                            jacobian[2] = Double(rotationJacobian.z)
+                            jacobian[3] = Double(targetNormalCurrent.x)
+                            jacobian[4] = Double(targetNormalCurrent.y)
+                            jacobian[5] = Double(targetNormalCurrent.z)
+                            accumulate(
+                                residual: residual, jacobian: jacobian,
+                                huber: geometryHuber, scale: 1, into: &out)
+                            out.inliers += 1
+                            out.squaredResidual += residual * residual
+                        }
+                    }
+                }
+            }
+
+            guard let previous, gradientThreshold.isFinite else { continue }
+            let previousPoint = previousWorldToCamera.apply(worldPoint)
+            guard previousPoint.z > 0.1 else { continue }
+            let x = previous.fx * previousPoint.x / previousPoint.z + previous.cx
+            let y = previous.fy * previousPoint.y / previousPoint.z + previous.cy
+            guard x >= 0, y >= 0, x < Float(previous.width - 1), y < Float(previous.height - 1),
+                let previousDepth = bilinear(
+                    previous.depthMeters, width: previous.width, x: x, y: y),
+                let referenceIntensity = bilinear(
+                    previous.intensity, width: previous.width, x: x, y: y),
+                let gx = bilinear(previous.gradientX, width: previous.width, x: x, y: y),
+                let gy = bilinear(previous.gradientY, width: previous.width, x: x, y: y),
+                abs(previousDepth - previousPoint.z) <= max(0.03, gate),
+                hypot(gx, gy) >= gradientThreshold
+            else { continue }
+            let residual = Double(
+                current.intensity[i] - (exposureGain * referenceIntensity + exposureOffset))
+            let iz = 1 / previousPoint.z
+            let du = SIMD3<Float>(
+                previous.fx * iz, 0,
+                -previous.fx * previousPoint.x * iz * iz)
+            let dv = SIMD3<Float>(
+                0, previous.fy * iz,
+                -previous.fy * previousPoint.y * iz * iz)
+            for column in 0..<6 {
+                let deltaWorld: SIMD3<Float>
+                if column < 3 {
+                    deltaWorld = poseRotation * simd_cross(axes[column], p)
+                } else {
+                    deltaWorld = poseRotation * axes[column - 3]
+                }
+                let deltaPrevious = previousWorldToCamera.rotation3 * deltaWorld
+                jacobian[column] = -Double(
+                    exposureGain
+                        * (gx * simd_dot(du, deltaPrevious)
+                            + gy * simd_dot(dv, deltaPrevious)))
+            }
+            accumulate(
+                residual: residual, jacobian: jacobian,
+                huber: photoHuber, scale: photoWeight, into: &out)
+        }
+        for row in 0..<6 {
+            for column in 0..<row { out.h[row * 6 + column] = out.h[column * 6 + row] }
+        }
+        return out
+    }
+
+    private static func accumulate(
+        residual: Double, jacobian: [Double], huber: Double, scale: Double,
+        into out: inout Linearization
+    ) {
+        let magnitude = abs(residual)
+        let weight = scale * (magnitude <= huber ? 1 : huber / magnitude)
+        for row in 0..<6 {
+            let jr = jacobian[row]
+            out.g[row] += weight * jr * residual
+            for column in row..<6 {
+                out.h[row * 6 + column] += weight * jr * jacobian[column]
+            }
+        }
+    }
+
+    private static func strongGradientThreshold(_ level: RGBDPyramidLevel) -> Float {
+        var magnitudes: [Float] = []
+        for i in level.depthMeters.indices where level.depthMeters[i].isFinite {
+            magnitudes.append(hypot(level.gradientX[i], level.gradientY[i]))
+        }
+        guard !magnitudes.isEmpty else { return .infinity }
+        magnitudes.sort()
+        return magnitudes[Int(Double(magnitudes.count - 1) * 0.70)]
+    }
+
+    /// Estimate a robustly bounded affine exposure correction (current ≈
+    /// gain × reference + offset) from coarse projected RGB-D overlap.
+    private static func estimateExposure(
+        current: RGBDPyramidLevel, previous: RGBDPyramidLevel,
+        previousPose: Mat4, pose: Mat4
+    ) -> (gain: Float, offset: Float) {
+        let previousWorldToCamera = simd_inverse(previousPose)
+        var count = 0.0
+        var sumX = 0.0
+        var sumY = 0.0
+        var sumXX = 0.0
+        var sumXY = 0.0
+        for row in Swift.stride(from: 2, to: current.height - 2, by: 8) {
+            for column in Swift.stride(from: 2, to: current.width - 2, by: 8) {
+                let i = row * current.width + column
+                guard current.depthMeters[i].isFinite else { continue }
+                let p = previousWorldToCamera.apply(pose.apply(current.vertices[i]))
+                guard p.z > 0.1 else { continue }
+                let x = previous.fx * p.x / p.z + previous.cx
+                let y = previous.fy * p.y / p.z + previous.cy
+                guard x >= 0, y >= 0, x < Float(previous.width - 1),
+                    y < Float(previous.height - 1),
+                    let reference = bilinear(previous.intensity, width: previous.width, x: x, y: y)
+                else { continue }
+                let target = Double(current.intensity[i])
+                let source = Double(reference)
+                count += 1
+                sumX += source
+                sumY += target
+                sumXX += source * source
+                sumXY += source * target
+            }
+        }
+        let denominator = count * sumXX - sumX * sumX
+        guard count >= 32, denominator > 1e-8 else { return (1, 0) }
+        let gain = max(0.5, min(2, (count * sumXY - sumX * sumY) / denominator))
+        let offset = max(-0.25, min(0.25, (sumY - gain * sumX) / count))
+        return (Float(gain), Float(offset))
+    }
+
+    private static func rotationPrealign(
+        current: RGBDPyramidLevel, previous: RGBDPyramidLevel,
+        previousPose: Mat4, pose initialPose: Mat4,
+        gain: Float, offset: Float
+    ) -> Mat4 {
+        let previousWorldToCamera = simd_inverse(previousPose)
+        let gradientThreshold = strongGradientThreshold(previous)
+        guard gradientThreshold.isFinite else { return initialPose }
+        var pose = initialPose
+        let axes = [SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0), SIMD3<Float>(0, 0, 1)]
+        for _ in 0..<4 {
+            var h = [Double](repeating: 0, count: 9)
+            var g = [Double](repeating: 0, count: 3)
+            var samples = 0
+            for row in Swift.stride(from: 2, to: current.height - 2, by: 2) {
+                for column in Swift.stride(from: 2, to: current.width - 2, by: 2) {
+                    let i = row * current.width + column
+                    guard current.depthMeters[i].isFinite else { continue }
+                    let p = current.vertices[i]
+                    let previousPoint = previousWorldToCamera.apply(pose.apply(p))
+                    guard previousPoint.z > 0.1 else { continue }
+                    let x = previous.fx * previousPoint.x / previousPoint.z + previous.cx
+                    let y = previous.fy * previousPoint.y / previousPoint.z + previous.cy
+                    guard x >= 0, y >= 0, x < Float(previous.width - 1),
+                        y < Float(previous.height - 1),
+                        let previousDepth = bilinear(
+                            previous.depthMeters, width: previous.width, x: x, y: y),
+                        abs(previousDepth - previousPoint.z) <= 0.10,
+                        let reference = bilinear(
+                            previous.intensity, width: previous.width, x: x, y: y),
+                        let gx = bilinear(previous.gradientX, width: previous.width, x: x, y: y),
+                        let gy = bilinear(previous.gradientY, width: previous.width, x: x, y: y),
+                        hypot(gx, gy) >= gradientThreshold
+                    else { continue }
+
+                    let iz = 1 / previousPoint.z
+                    let du = SIMD3<Float>(
+                        previous.fx * iz, 0,
+                        -previous.fx * previousPoint.x * iz * iz)
+                    let dv = SIMD3<Float>(
+                        0, previous.fy * iz,
+                        -previous.fy * previousPoint.y * iz * iz)
+                    var jacobian = [Double](repeating: 0, count: 3)
+                    for j in 0..<3 {
+                        let deltaWorld = pose.rotation3 * simd_cross(axes[j], p)
+                        let deltaPrevious = previousWorldToCamera.rotation3 * deltaWorld
+                        jacobian[j] = -Double(
+                            gain
+                                * (gx * simd_dot(du, deltaPrevious)
+                                    + gy * simd_dot(dv, deltaPrevious)))
+                    }
+                    let residual = Double(current.intensity[i] - (gain * reference + offset))
+                    let weight = abs(residual) <= 0.05 ? 1.0 : 0.05 / abs(residual)
+                    for a in 0..<3 {
+                        g[a] += weight * jacobian[a] * residual
+                        for b in a..<3 { h[a * 3 + b] += weight * jacobian[a] * jacobian[b] }
+                    }
+                    samples += 1
+                }
+            }
+            guard samples >= 50 else { break }
+            for row in 0..<3 {
+                for column in 0..<row { h[row * 3 + column] = h[column * 3 + row] }
+                h[row * 3 + row] += 1e-6
+            }
+            guard let delta = solve3(h, g.map { -$0 }), delta.allSatisfy(\.isFinite) else { break }
+            var omega = SIMD3<Float>(Float(delta[0]), Float(delta[1]), Float(delta[2]))
+            let angle = simd_length(omega)
+            if angle > 0.15 { omega *= 0.15 / angle }
+            pose = pose * expSE3(rotation: omega, translation: .zero)
+            pose = Mat4(rotation: orthonormalize(pose.rotation3), translation: pose.translation3)
+            if simd_length(omega) < 1e-4 { break }
+        }
+        return pose
+    }
+
+    private static func solve3(_ matrix: [Double], _ rhs: [Double]) -> [Double]? {
+        guard matrix.count == 9, rhs.count == 3 else { return nil }
+        var a = matrix
+        var b = rhs
+        for column in 0..<3 {
+            var pivot = column
+            for row in (column + 1)..<3 where abs(a[row * 3 + column]) > abs(a[pivot * 3 + column])
+            {
+                pivot = row
+            }
+            guard abs(a[pivot * 3 + column]) > 1e-12 else { return nil }
+            if pivot != column {
+                for j in column..<3 { a.swapAt(column * 3 + j, pivot * 3 + j) }
+                b.swapAt(column, pivot)
+            }
+            for row in (column + 1)..<3 {
+                let factor = a[row * 3 + column] / a[column * 3 + column]
+                for j in column..<3 { a[row * 3 + j] -= factor * a[column * 3 + j] }
+                b[row] -= factor * b[column]
+            }
+        }
+        var x = [Double](repeating: 0, count: 3)
+        for row in stride(from: 2, through: 0, by: -1) {
+            var value = b[row]
+            for column in (row + 1)..<3 { value -= a[row * 3 + column] * x[column] }
+            x[row] = value / a[row * 3 + row]
+        }
+        return x
+    }
+
+    private static func bilinear(
+        _ image: [Float], width: Int, x: Float, y: Float
+    ) -> Float? {
+        let x0 = Int(x)
+        let y0 = Int(y)
+        let dx = x - Float(x0)
+        let dy = y - Float(y0)
+        let i = y0 * width + x0
+        let a = image[i]
+        let b = image[i + 1]
+        let c = image[i + width]
+        let d = image[i + width + 1]
+        guard a.isFinite, b.isFinite, c.isFinite, d.isFinite else { return nil }
+        return (a * (1 - dx) + b * dx) * (1 - dy)
+            + (c * (1 - dx) + d * dx) * dy
     }
 }
 
@@ -719,6 +1232,11 @@ final class MappingPipeline: @unchecked Sendable {
         var fps: Double = 0
         var processMs: Double = 0
         var inlierRatio: Float = 0
+        var residualRMS: Float = 0
+        var minimumEigenvalue: Float = 0
+        var hessianConditionRatio: Float = 0
+        var fusionAllowed = false
+        var poseCovariance: [Double]?
         var sequence: UInt32 = 0
         var droppedFrames: UInt64 = 0
         var recordingDrops: UInt64 = 0
@@ -785,6 +1303,13 @@ final class MappingPipeline: @unchecked Sendable {
         var lastFrame: UInt64 = 0
         var lastSequence: UInt32?
         var droppedFrames: UInt64 = 0
+        var motionFrameOrdinal: UInt64 = 0
+        var previousMotionPose: Mat4?
+        var previousMotionTime: UInt64?
+        var lastMotionTime: UInt64?
+        var previousRGBD: [RGBDPyramidLevel]?
+        var previousRGBDPose = Mat4.identity
+        var predictionSigma: Float = 0.03
         var fps = 0.0
 
         while true {
@@ -804,6 +1329,13 @@ final class MappingPipeline: @unchecked Sendable {
                 lostFrames = 0
                 lastSequence = nil
                 droppedFrames = 0
+                motionFrameOrdinal = 0
+                previousMotionPose = nil
+                previousMotionTime = nil
+                lastMotionTime = nil
+                previousRGBD = nil
+                previousRGBDPose = .identity
+                predictionSigma = 0.03
                 lock.lock()
                 snap.note = "map reset"
                 lock.unlock()
@@ -835,22 +1367,106 @@ final class MappingPipeline: @unchecked Sendable {
                 if gap < 0x8000_0000 { droppedFrames &+= UInt64(gap) }
             }
             if frame.organized != nil { lastSequence = sequence }
+
+            motionFrameOrdinal &+= 1
+            let currentMotionTime =
+                frame.organized.map { $0.timestamp }
+                ?? motionFrameOrdinal
+            var predictedPose = pose
+            if let olderPose = previousMotionPose,
+                let olderTime = previousMotionTime,
+                let lastTimeForPose = lastMotionTime,
+                currentMotionTime > lastTimeForPose,
+                lastTimeForPose > olderTime
+            {
+                let delta = simd_inverse(olderPose) * pose
+                let intervalRatio =
+                    Double(currentMotionTime - lastTimeForPose)
+                    / Double(lastTimeForPose - olderTime)
+                predictedPose = pose * powerSE3(delta, intervalRatio)
+            }
+            let adaptiveGate = min(0.15, max(0.025, 3 * predictionSigma))
+            let poseBeforeFrame = pose
+            let organizedSamples = proc.rgbdPyramid.first.map { _ in
+                (points: proc.trackPoints, normals: proc.trackNormals)
+            }
+            let usableCount = organizedSamples?.points.count ?? proc.trackPoints.count
             var state = "tracking"
             var lost = false
             var inlier: Float = 1
+            var residualRMS: Float = 0
+            var minimumEigenvalue: Float = 0
+            var hessianConditionRatio: Float = 0
+            var poseCovariance: [Double]?
+            var fusionAllowed = false
+            var poseEstimateValid = false
 
-            if proc.trackPoints.count < 150 {
-                state = "too few usable points (closer than 0.4 m or featureless?)"
+            if usableCount < 150 {
+                state = "too few usable points (outside 0.5–4.0 m or featureless?)"
                 lost = true
             } else if model.isEmpty {
-                model.integrate(points: proc.trackPoints, normals: proc.trackNormals, pose: pose)
+                if let organizedSamples {
+                    model.integrate(
+                        points: organizedSamples.points, normals: organizedSamples.normals,
+                        pose: pose)
+                    previousRGBD = proc.rgbdPyramid
+                    previousRGBDPose = pose
+                } else {
+                    model.integrate(
+                        points: proc.trackPoints, normals: proc.trackNormals, pose: pose)
+                }
+                fusionAllowed = true
+                poseEstimateValid = true
+            } else if proc.rgbdPyramid.count >= 3 {
+                let r = Tracker.alignProjective(
+                    current: proc.rgbdPyramid, previous: previousRGBD,
+                    previousPose: previousRGBDPose, model: model,
+                    initial: predictedPose, gate: adaptiveGate)
+                inlier = r.inlierRatio
+                residualRMS = r.rmse
+                minimumEigenvalue = r.smallestEigenvalue
+                hessianConditionRatio = r.hessianConditionRatio
+                poseCovariance = r.covariance
+                if r.ok {
+                    pose = r.pose
+                    poseEstimateValid = true
+                    fusionAllowed = r.fusionAllowed
+                    lostFrames = 0
+                    if fusionAllowed {
+                        if let organizedSamples {
+                            model.integrate(
+                                points: organizedSamples.points, normals: organizedSamples.normals,
+                                pose: pose)
+                        }
+                    } else {
+                        state = "pose tracked; fusion gated"
+                    }
+                    previousRGBD = proc.rgbdPyramid
+                    previousRGBDPose = pose
+                    predictionSigma = min(
+                        0.10,
+                        max(
+                            0.005,
+                            0.9 * predictionSigma
+                                + 0.1 * r.predictionTranslationError))
+                } else {
+                    pose = predictedPose
+                    lostFrames += 1
+                    lost = true
+                    state =
+                        lostFrames > 15
+                        ? "LOST - point back at a mapped area, or press R"
+                        : "tracking weak…"
+                }
             } else {
                 let r = Tracker.align(
                     points: proc.trackPoints, normals: proc.trackNormals,
-                    model: model, initial: pose)
+                    model: model, initial: predictedPose)
                 inlier = r.inlierRatio
                 if r.ok {
                     pose = r.pose
+                    poseEstimateValid = true
+                    fusionAllowed = true
                     model.integrate(
                         points: proc.trackPoints, normals: proc.trackNormals, pose: pose)
                     lostFrames = 0
@@ -864,8 +1480,15 @@ final class MappingPipeline: @unchecked Sendable {
                 }
             }
 
-            if !lost {
+            if poseEstimateValid {
+                previousMotionPose = poseBeforeFrame
+                previousMotionTime = lastMotionTime
+                lastMotionTime = currentMotionTime
+            }
+            if !lost && fusionAllowed {
                 map.insert(proc.live, pose: pose)
+            }
+            if !lost {
                 trajectory.append(pose.translation3)
             }
 
@@ -876,6 +1499,9 @@ final class MappingPipeline: @unchecked Sendable {
             snap.lost = lost
             snap.stats = Stats(
                 fps: fps, processMs: ms, inlierRatio: inlier,
+                residualRMS: residualRMS, minimumEigenvalue: minimumEigenvalue,
+                hessianConditionRatio: hessianConditionRatio,
+                fusionAllowed: fusionAllowed, poseCovariance: poseCovariance,
                 sequence: sequence, droppedFrames: droppedFrames,
                 recordingDrops: recorder?.droppedFrames ?? 0,
                 mapPoints: map.publishedCount, modelVoxels: model.count, state: state)

@@ -204,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
              \(pipeline.source.name)  ·  \(st.state)\(s.note.isEmpty ? "" : "  ·  \(s.note)")
                \(String(format: "%4.1f fps   %5.1f ms/frame   inliers %3.0f%%   map %d pts   model %d voxels",
                    st.fps, st.processMs, st.inlierRatio * 100, st.mapPoints, st.modelVoxels))
+             ICP RMS: \(String(format: "%5.1f mm", st.residualRMS * 1000))   Hessian λmin/λmax: \(String(format: "%.3g", st.hessianConditionRatio))   fusion: \(st.fusionAllowed ? "on" : "gated")
              sensor sequence: \(st.sequence)   skipped: \(st.droppedFrames)   recording drops: \(st.recordingDrops)
              follow: \(renderer.camera.follow ? "on" : "off")
              drag orbit · right-drag pan · scroll/pinch zoom · F follow · R reset · S save PLY

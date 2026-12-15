@@ -65,6 +65,56 @@ func expSO3(_ w: SIMD3<Float>) -> simd_float3x3 {
     return simd_float3x3(simd_quatf(angle: theta, axis: w / theta))
 }
 
+/// SE(3) exponential for a twist ordered as rotation vector then translation.
+func expSE3(rotation w: SIMD3<Float>, translation v: SIMD3<Float>) -> Mat4 {
+    let theta = simd_length(w)
+    let b: Float
+    let c: Float
+    if theta < 1e-4 {
+        b = 0.5 - theta * theta / 24
+        c = 1 / 6 - theta * theta / 120
+    } else {
+        b = (1 - cos(theta)) / (theta * theta)
+        c = (theta - sin(theta)) / (theta * theta * theta)
+    }
+    let t = v + b * simd_cross(w, v) + c * simd_cross(w, simd_cross(w, v))
+    return Mat4(rotation: orthonormalize(expSO3(w)), translation: t)
+}
+
+/// SE(3) logarithm ordered as [wx, wy, wz, vx, vy, vz].
+func logSE3(_ transform: Mat4) -> [Double] {
+    let q = simd_quatf(transform.rotation3)
+    var axis = q.imag
+    var real = q.real
+    if real < 0 {
+        axis = -axis
+        real = -real
+    }
+    let sine = simd_length(axis)
+    let theta = 2 * atan2(sine, real)
+    let w: SIMD3<Float> = sine < 1e-7 ? 2 * axis : axis * (theta / sine)
+    let t = transform.translation3
+    let a: Float
+    if theta < 1e-4 {
+        a = 1 / 12 + theta * theta / 720
+    } else {
+        let half = theta * 0.5
+        a = (1 - half * cos(half) / sin(half)) / (theta * theta)
+    }
+    let v =
+        t - 0.5 * simd_cross(w, t)
+        + a * simd_cross(w, simd_cross(w, t))
+    return [Double(w.x), Double(w.y), Double(w.z), Double(v.x), Double(v.y), Double(v.z)]
+}
+
+func powerSE3(_ transform: Mat4, _ exponent: Double) -> Mat4 {
+    let xi = logSE3(transform)
+    let scaled = xi.map { Float($0 * exponent) }
+    return expSE3(
+        rotation: SIMD3<Float>(scaled[0], scaled[1], scaled[2]),
+        translation: SIMD3<Float>(scaled[3], scaled[4], scaled[5]))
+}
+
 /// Removes numerical drift so the matrix stays a pure rotation.
 func orthonormalize(_ r: simd_float3x3) -> simd_float3x3 {
     simd_float3x3(simd_normalize(simd_quatf(r)))
@@ -153,4 +203,92 @@ func solve6(_ a: [Double], _ b: [Double]) -> [Double]? {
         x[i] = s / l[i * 6 + i]
     }
     return x
+}
+
+/// Symmetric LDLᵀ solve for the damped normal equations used by RGB-D tracking.
+func solve6LDLT(_ a: [Double], _ b: [Double]) -> [Double]? {
+    guard a.count == 36, b.count == 6 else { return nil }
+    var lower = [Double](repeating: 0, count: 36)
+    var diagonal = [Double](repeating: 0, count: 6)
+    for i in 0..<6 {
+        lower[i * 6 + i] = 1
+        for j in 0..<i {
+            var value = a[i * 6 + j]
+            for k in 0..<j {
+                value -= lower[i * 6 + k] * diagonal[k] * lower[j * 6 + k]
+            }
+            guard abs(diagonal[j]) > 1e-15 else { return nil }
+            lower[i * 6 + j] = value / diagonal[j]
+        }
+        var value = a[i * 6 + i]
+        for k in 0..<i { value -= lower[i * 6 + k] * lower[i * 6 + k] * diagonal[k] }
+        guard value.isFinite, value > 1e-14 else { return nil }
+        diagonal[i] = value
+    }
+
+    var y = [Double](repeating: 0, count: 6)
+    for i in 0..<6 {
+        var value = b[i]
+        for j in 0..<i { value -= lower[i * 6 + j] * y[j] }
+        y[i] = value
+    }
+    let z = (0..<6).map { y[$0] / diagonal[$0] }
+    var x = [Double](repeating: 0, count: 6)
+    for i in stride(from: 5, through: 0, by: -1) {
+        var value = z[i]
+        for j in (i + 1)..<6 { value -= lower[j * 6 + i] * x[j] }
+        x[i] = value
+    }
+    return x
+}
+
+/// Jacobi eigenvalue iteration for a symmetric 6×6 matrix, used to reject
+/// underconstrained tracking updates before they are fused.
+func symmetricEigenvalues6(_ matrix: [Double]) -> [Double] {
+    guard matrix.count == 36 else { return Array(repeating: 0, count: 6) }
+    var a = matrix
+    for _ in 0..<80 {
+        var p = 0
+        var q = 1
+        var largest = 0.0
+        for i in 0..<6 {
+            for j in (i + 1)..<6 where abs(a[i * 6 + j]) > largest {
+                largest = abs(a[i * 6 + j])
+                p = i
+                q = j
+            }
+        }
+        if largest < 1e-10 { break }
+        let app = a[p * 6 + p]
+        let aqq = a[q * 6 + q]
+        let apq = a[p * 6 + q]
+        let angle = 0.5 * atan2(2 * apq, aqq - app)
+        let c = cos(angle)
+        let s = sin(angle)
+        for k in 0..<6 where k != p && k != q {
+            let akp = a[k * 6 + p]
+            let akq = a[k * 6 + q]
+            a[k * 6 + p] = c * akp - s * akq
+            a[p * 6 + k] = a[k * 6 + p]
+            a[k * 6 + q] = s * akp + c * akq
+            a[q * 6 + k] = a[k * 6 + q]
+        }
+        a[p * 6 + p] = c * c * app - 2 * s * c * apq + s * s * aqq
+        a[q * 6 + q] = s * s * app + 2 * s * c * apq + c * c * aqq
+        a[p * 6 + q] = 0
+        a[q * 6 + p] = 0
+    }
+    return (0..<6).map { a[$0 * 6 + $0] }.sorted()
+}
+
+func inverseSymmetric6(_ matrix: [Double]) -> [Double]? {
+    guard matrix.count == 36 else { return nil }
+    var inverse = [Double](repeating: 0, count: 36)
+    for column in 0..<6 {
+        var basis = [Double](repeating: 0, count: 6)
+        basis[column] = 1
+        guard let solution = solve6LDLT(matrix, basis) else { return nil }
+        for row in 0..<6 { inverse[row * 6 + column] = solution[row] }
+    }
+    return inverse
 }

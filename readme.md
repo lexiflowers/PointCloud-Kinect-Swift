@@ -30,4 +30,17 @@ export PKG_CONFIG_PATH="$HOME/.local/libfreenect2/lib/pkgconfig:$PKG_CONFIG_PATH
 swift build
 ```
 
+LiveMap supports organized Kinect RGB-D recording and deterministic replay:
+
+```text
+swift run -c release LiveMap --record ~/captures/run-001
+swift run -c release LiveMap --rgbd-replay ~/captures/run-001 --fps 15
+```
+
+Each recording contains `intrinsics.json`, `frames.csv`, and paired lossless PNGs
+(`uint16` depth in millimetres, zero invalid; registered RGBA colour). The recorder
+uses a bounded asynchronous queue; any frames it cannot record are reported in
+the HUD rather than delaying tracking. Existing point-cloud replay remains
+available with `--replay <directory>`.
+
 Example use in `.vscode/launch.json`.

@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
 
 #include <libfreenect2/frame_listener_impl.h>
 #include <libfreenect2/libfreenect2.hpp>
@@ -31,6 +33,8 @@ struct kinect2_device {
   bool hasFrame = false;
   bool hasApplied =
       false; // tracks whether apply() was called for current frame
+  kinect2_intrinsics_t intrinsics{};
+  uint32_t sequence = 0;
 };
 
 extern "C" int kinect2_depth_width() { return kDepthWidth; }
@@ -99,6 +103,8 @@ extern "C" int kinect2_start(kinect2_device_t *k) {
   // Must be called AFTER start() - documented requirement
   k->registration = new libfreenect2::Registration(
       k->dev->getIrCameraParams(), k->dev->getColorCameraParams());
+  const auto ir = k->dev->getIrCameraParams();
+  k->intrinsics = {ir.fx, ir.fy, ir.cx, ir.cy};
 
   k->undistorted = new libfreenect2::Frame(kDepthWidth, kDepthHeight, 4);
   k->registered = new libfreenect2::Frame(kDepthWidth, kDepthHeight, 4);
@@ -136,6 +142,8 @@ extern "C" void kinect2_close(kinect2_device_t *k) {
   delete k;
 }
 
+static bool ensure_applied(kinect2_device_t *k);
+
 extern "C" int kinect2_wait_frame(kinect2_device_t *k, int timeout_ms) {
   if (!k || !k->listener || !k->started)
     return -1;
@@ -146,11 +154,67 @@ extern "C" int kinect2_wait_frame(kinect2_device_t *k, int timeout_ms) {
     k->hasApplied = false;
   }
 
-  if (!k->listener->waitForNewFrame(k->frames, timeout_ms))
+  libfreenect2::FrameMap candidate;
+  if (!k->listener->waitForNewFrame(candidate, timeout_ms))
     return -1;
 
+  k->frames = std::move(candidate);
   k->hasFrame = true;
   k->hasApplied = false;
+
+  // The synchronous listener can accumulate frames while mapping is busy.
+  // Drain immediately available frames and retain only the newest complete one.
+  ++k->sequence;
+  while (true) {
+    libfreenect2::FrameMap newer;
+    if (!k->listener->waitForNewFrame(newer, 0))
+      break;
+    k->listener->release(k->frames);
+    k->frames = std::move(newer);
+    k->hasApplied = false;
+    ++k->sequence;
+  }
+  return 0;
+}
+
+extern "C" int kinect2_get_intrinsics(kinect2_device_t *k,
+                                      kinect2_intrinsics_t *out) {
+  if (!k || !out || !k->started || k->intrinsics.fx <= 0.0f ||
+      k->intrinsics.fy <= 0.0f)
+    return -1;
+  *out = k->intrinsics;
+  return 0;
+}
+
+extern "C" int kinect2_get_frame(kinect2_device_t *k, kinect2_frame_t *out) {
+  const size_t pixels = static_cast<size_t>(kDepthWidth) * kDepthHeight;
+  if (!k || !out || !out->depth || !out->rgba || out->depth_capacity < pixels ||
+      out->rgba_capacity < pixels * 4 || !ensure_applied(k))
+    return -1;
+
+  const float *sourceDepth =
+      reinterpret_cast<const float *>(k->undistorted->data);
+  const uint8_t *sourceColor = k->registered->data;
+  for (size_t i = 0; i < pixels; ++i) {
+    const float zMm = sourceDepth[i];
+    out->depth[i] = std::isfinite(zMm) && zMm > 0.0f
+                        ? zMm * 0.001f
+                        : std::numeric_limits<float>::quiet_NaN();
+    const size_t src = i * 4;
+    const size_t dst = i * 4;
+    out->rgba[dst + 0] = sourceColor[src + 2]; // registered input is BGRX
+    out->rgba[dst + 1] = sourceColor[src + 1];
+    out->rgba[dst + 2] = sourceColor[src + 0];
+    out->rgba[dst + 3] = 255;
+  }
+
+  auto depth = k->frames.find(libfreenect2::Frame::Depth);
+  if (depth == k->frames.end())
+    return -1;
+  out->width = kDepthWidth;
+  out->height = kDepthHeight;
+  out->timestamp = depth->second->timestamp;
+  out->sequence = k->sequence;
   return 0;
 }
 

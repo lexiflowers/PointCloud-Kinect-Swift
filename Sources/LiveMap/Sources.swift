@@ -7,6 +7,26 @@ import simd
 struct Frame {
     var points: [SIMD3<Float>]  // metres, camera frame (x right, y down, z forward)
     var colors: [UInt32]  // packRGB(r, g, b)
+    var organized: OrganizedRGBDFrame? = nil
+}
+
+struct CameraIntrinsics: Sendable {
+    var fx: Float
+    var fy: Float
+    var cx: Float
+    var cy: Float
+}
+
+/// Row-major RGB-D frame. Invalid depth samples are represented by NaN.
+struct OrganizedRGBDFrame: Sendable {
+    var width: Int
+    var height: Int
+    var depthMeters: [Float]
+    var rgba: [UInt8]
+    var intrinsics: CameraIntrinsics
+    /// Raw device timestamp; its unit is intentionally not assumed.
+    var timestamp: UInt64
+    var sequence: UInt32
 }
 
 protocol FrameSource: AnyObject {
@@ -23,9 +43,15 @@ final class KinectSource: FrameSource {
     let name = "Kinect v2 (live)"
     var isFinished: Bool { false }
 
-    private var buffer: [kinect2_point_t]
+    private var depthBuffer: [Float]
+    private var rgbaBuffer: [UInt8]
     private let waitFrame: () -> Bool
-    private let readPoints: (UnsafeMutablePointer<kinect2_point_t>, Int) -> Int
+    private let readFrame:
+        (
+            UnsafeMutablePointer<kinect2_frame_t>, UnsafeMutableBufferPointer<Float>,
+            UnsafeMutableBufferPointer<UInt8>
+        ) -> Bool
+    private let intrinsics: CameraIntrinsics
     private let shutdown: () -> Void
 
     init?() {
@@ -35,17 +61,29 @@ final class KinectSource: FrameSource {
             return nil
         }
 
-        let maxPoints = Int(kinect2_depth_width() * kinect2_depth_height())
-        buffer = Array(
-            repeating: kinect2_point_t(x: 0, y: 0, z: 0, r: 0, g: 0, b: 0, a: 0),
-            count: maxPoints
-        )
+        let width = Int(kinect2_depth_width())
+        let height = Int(kinect2_depth_height())
+        let pixels = width * height
+        depthBuffer = Array(repeating: .nan, count: pixels)
+        rgbaBuffer = Array(repeating: 0, count: pixels * 4)
+
+        var cIntrinsics = kinect2_intrinsics_t()
+        guard kinect2_get_intrinsics(dev, &cIntrinsics) == 0 else {
+            kinect2_close(dev)
+            return nil
+        }
+        intrinsics = CameraIntrinsics(
+            fx: cIntrinsics.fx, fy: cIntrinsics.fy,
+            cx: cIntrinsics.cx, cy: cIntrinsics.cy)
 
         waitFrame = { kinect2_wait_frame(dev, 2000) == 0 }
 
-        // Same call as PointCloud.swift's capture loop.
-        readPoints = { out, capacity in
-            Int(kinect2_get_point_cloud(dev, out, capacity, 0))
+        readFrame = { out, depth, rgba in
+            out.pointee.depth = depth.baseAddress
+            out.pointee.depth_capacity = depth.count
+            out.pointee.rgba = rgba.baseAddress
+            out.pointee.rgba_capacity = rgba.count
+            return kinect2_get_frame(dev, out) == 0
         }
 
         shutdown = {
@@ -58,20 +96,18 @@ final class KinectSource: FrameSource {
 
     func nextFrame() -> Frame? {
         guard waitFrame() else { return nil }
-        let n = buffer.withUnsafeMutableBufferPointer { readPoints($0.baseAddress!, $0.count) }
-        let m = max(0, min(n, buffer.count))
-
-        var pts = [SIMD3<Float>]()
-        var cols = [UInt32]()
-        pts.reserveCapacity(m)
-        cols.reserveCapacity(m)
-        for i in 0..<m {
-            let p = buffer[i]
-            guard p.z.isFinite, p.z > 0 else { continue }
-            pts.append(SIMD3<Float>(p.x, p.y, p.z))
-            cols.append(packRGB(p.r, p.g, p.b))
+        var cFrame = kinect2_frame_t()
+        let copied = depthBuffer.withUnsafeMutableBufferPointer { depth in
+            rgbaBuffer.withUnsafeMutableBufferPointer { rgba in
+                readFrame(&cFrame, depth, rgba)
+            }
         }
-        return Frame(points: pts, colors: cols)
+        guard copied else { return nil }
+        let organized = OrganizedRGBDFrame(
+            width: Int(cFrame.width), height: Int(cFrame.height),
+            depthMeters: depthBuffer, rgba: rgbaBuffer, intrinsics: intrinsics,
+            timestamp: cFrame.timestamp, sequence: cFrame.sequence)
+        return Frame(points: [], colors: [], organized: organized)
     }
 
     func restart() {}

@@ -2,6 +2,8 @@
 //
 //   swift run -c release LiveMap                     # live Kinect
 //   swift run -c release LiveMap --replay ~/captures # replay frame_*.ply at 15 fps
+//   swift run -c release LiveMap --record ~/rgbd-run # record organized RGB-D PNGs
+//   swift run -c release LiveMap --rgbd-replay ~/rgbd-run
 //
 // Controls: drag = orbit · right-drag = pan · scroll/pinch = zoom
 //           F = follow camera · R = reset map · S = save map as PLY
@@ -10,6 +12,8 @@ import MetalKit
 
 struct Options {
     var replay: URL?
+    var rgbdReplay: URL?
+    var record: URL?
     var fps: Double = 15
     var displayVoxel: Float = 0.015
 
@@ -22,6 +26,12 @@ struct Options {
             case "--replay" where i + 1 < a.count:
                 i += 1
                 o.replay = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
+            case "--rgbd-replay" where i + 1 < a.count:
+                i += 1
+                o.rgbdReplay = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
+            case "--record" where i + 1 < a.count:
+                i += 1
+                o.record = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
             case "--fps" where i + 1 < a.count:
                 i += 1
                 o.fps = Double(a[i]) ?? o.fps
@@ -69,6 +79,7 @@ final class MapView: MTKView {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
     private var renderer: Renderer!
@@ -83,7 +94,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let opts = Options.parse()
 
         let source: FrameSource
-        if let dir = opts.replay {
+        if let dir = opts.rgbdReplay {
+            guard let s = RGBDReplaySource(directory: dir, fps: opts.fps) else {
+                fail("No valid RGB-D recording found in \(dir.path)")
+            }
+            source = s
+        } else if let dir = opts.replay {
             guard let s = ReplaySource(directory: dir, fps: opts.fps) else {
                 fail("No .ply frames found in \(dir.path)")
             }
@@ -97,12 +113,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             source = s
         }
 
+        let recorder: RGBDRecorder?
+        if let directory = opts.record {
+            guard opts.rgbdReplay == nil, opts.replay == nil else {
+                fail("--record can only be used with the live Kinect source.")
+            }
+            do {
+                recorder = try RGBDRecorder(directory: directory)
+            } catch {
+                fail("Could not start RGB-D recording: \(error.localizedDescription)")
+            }
+        } else {
+            recorder = nil
+        }
+
         guard let map = DisplayMap(device: device, capacity: 6_000_000, voxel: opts.displayVoxel),
             let traj = TrajectoryBuffer(device: device, capacity: 500_000)
         else {
             fail("Could not allocate GPU buffers.")
         }
-        pipeline = MappingPipeline(source: source, map: map, trajectory: traj)
+        pipeline = MappingPipeline(
+            source: source, map: map, trajectory: traj, recorder: recorder)
 
         let rect = NSRect(x: 0, y: 0, width: 1280, height: 800)
         window = NSWindow(
@@ -146,12 +177,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.makeFirstResponder(view)
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.updateLabel()
+            Task { @MainActor [weak self] in self?.updateLabel() }
         }
         pipeline.start()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pipeline?.recorder?.finish()
+    }
 
     private func handleKey(_ key: String) {
         switch key {
@@ -167,8 +202,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let st = s.stats
         label.stringValue = """
              \(pipeline.source.name)  ·  \(st.state)\(s.note.isEmpty ? "" : "  ·  \(s.note)")
-             \(String(format: "%4.1f fps   %5.1f ms/frame   inliers %3.0f%%   map %d pts   model %d voxels",
-                  st.fps, st.processMs, st.inlierRatio * 100, st.mapPoints, st.modelVoxels))
+               \(String(format: "%4.1f fps   %5.1f ms/frame   inliers %3.0f%%   map %d pts   model %d voxels",
+                   st.fps, st.processMs, st.inlierRatio * 100, st.mapPoints, st.modelVoxels))
+             sensor sequence: \(st.sequence)   skipped: \(st.droppedFrames)   recording drops: \(st.recordingDrops)
              follow: \(renderer.camera.follow ? "on" : "off")
              drag orbit · right-drag pan · scroll/pinch zoom · F follow · R reset · S save PLY
             """

@@ -42,6 +42,7 @@ struct ProcessedFrame {
     var trackPoints: [SIMD3<Float>]  // voxel centroids, camera frame
     var trackNormals: [SIMD3<Float>]  // unit normals, facing the camera
     var live: [MapVertex]  // decimated coloured points, camera frame
+    var livePixelIndices: [Int]  // source pixels for the organized live samples
     var rgbdPyramid: [RGBDPyramidLevel]
 }
 
@@ -58,6 +59,67 @@ struct RGBDPyramidLevel {
     var intensity: [Float]
     var gradientX: [Float]
     var gradientY: [Float]
+}
+
+struct GhostDepthReference {
+    var depth: FeatureDepthView
+    var pose: Mat4
+}
+
+/// Compares the current depth surface with an older, pose-aligned depth view.
+/// Pixels whose 3D surface moved by more than sensor/pose tolerance are marked
+/// dynamic; unknown or newly visible pixels remain usable.
+func staticSceneMask(
+    current: FeatureDepthView, currentPose: Mat4,
+    reference: GhostDepthReference
+) -> (keep: [Bool], rejected: Int) {
+    let count = current.width * current.height
+    guard current.depth.count == count,
+        reference.depth.depth.count == reference.depth.width * reference.depth.height,
+        current.fx > 0, current.fy > 0,
+        reference.depth.fx > 0, reference.depth.fy > 0
+    else {
+        return ([Bool](repeating: true, count: count), 0)
+    }
+
+    var keep = [Bool](repeating: true, count: count)
+    let worldToReference = simd_inverse(reference.pose)
+    for index in 0..<count {
+        let z = current.depth[index]
+        guard z.isFinite, z >= 0.5, z <= 4 else { continue }
+        let x = index % current.width
+        let y = index / current.width
+        let currentPoint = SIMD3<Float>(
+            (Float(x) - current.cx) * z / current.fx,
+            (Float(y) - current.cy) * z / current.fy,
+            z)
+        let referencePoint = worldToReference.apply(currentPose.apply(currentPoint))
+        guard referencePoint.z > 0.1 else { continue }
+        let referenceX = Int(
+            (reference.depth.fx * referencePoint.x / referencePoint.z
+                + reference.depth.cx).rounded())
+        let referenceY = Int(
+            (reference.depth.fy * referencePoint.y / referencePoint.z
+                + reference.depth.cy).rounded())
+        guard referenceX >= 0, referenceY >= 0,
+            referenceX < reference.depth.width, referenceY < reference.depth.height
+        else { continue }
+        let previousZ = reference.depth.depth[referenceY * reference.depth.width + referenceX]
+        guard previousZ.isFinite, previousZ >= 0.5, previousZ <= 4 else { continue }
+        let tolerance = max(0.05, referencePoint.z * 0.02)
+        if abs(referencePoint.z - previousZ) > tolerance { keep[index] = false }
+    }
+
+    // Expand by one pixel to suppress edge/flying-pixel fringes around movers.
+    let raw = keep
+    for y in 1..<(current.height - 1) {
+        for x in 1..<(current.width - 1) where !raw[y * current.width + x] {
+            for dy in -1...1 {
+                for dx in -1...1 { keep[(y + dy) * current.width + x + dx] = false }
+            }
+        }
+    }
+    return (keep, keep.reduce(into: 0) { if !$1 { $0 += 1 } })
 }
 
 enum FrameProcessor {
@@ -78,11 +140,13 @@ enum FrameProcessor {
             let pyramid = buildPyramid(organized, cleanedDepth: depth)
             guard let finest = pyramid.first else {
                 return ProcessedFrame(
-                    trackPoints: [], trackNormals: [], live: [], rgbdPyramid: [])
+                    trackPoints: [], trackNormals: [], live: [], livePixelIndices: [],
+                    rgbdPyramid: [])
             }
             var points: [SIMD3<Float>] = []
             var normals: [SIMD3<Float>] = []
             var live: [MapVertex] = []
+            var livePixelIndices: [Int] = []
             points.reserveCapacity(finest.depthMeters.count / sampleStride)
             normals.reserveCapacity(points.capacity)
             live.reserveCapacity(finest.depthMeters.count / sampleStride)
@@ -99,6 +163,7 @@ enum FrameProcessor {
                                 packRGB(
                                     organized.rgba[c], organized.rgba[c + 1], organized.rgba[c + 2])
                             ))
+                        livePixelIndices.append(i)
                         let n = finest.normals[i]
                         if simd_length_squared(n) > 0.5 {
                             points.append(p)
@@ -110,6 +175,7 @@ enum FrameProcessor {
             }
             return ProcessedFrame(
                 trackPoints: points, trackNormals: normals, live: live,
+                livePixelIndices: livePixelIndices,
                 rgbdPyramid: pyramid)
         }
 
@@ -200,7 +266,8 @@ enum FrameProcessor {
             tn.append(n)
         }
         return ProcessedFrame(
-            trackPoints: tp, trackNormals: tn, live: live, rgbdPyramid: [])
+            trackPoints: tp, trackNormals: tn, live: live, livePixelIndices: [],
+            rgbdPyramid: [])
     }
 
     private static func buildPyramid(
@@ -1306,6 +1373,8 @@ final class MappingPipeline: @unchecked Sendable {
         var tsdfBlocks = 0
         var tsdfSurfacePoints = 0
         var tsdfBlockOverflows: UInt64 = 0
+        var ghostFilterEnabled = true
+        var dynamicPixels = 0
         var visualInliers = 0
         var visualAssist = "off"
         var modelVoxels = 0
@@ -1326,6 +1395,7 @@ final class MappingPipeline: @unchecked Sendable {
         pose: .identity, live: [], lost: false, stats: Stats(), note: "")
     private var wantReset = false
     private var wantSave = false
+    private var ghostFilterEnabledValue = true
 
     init(
         source: FrameSource, map: DisplayMap, trajectory: TrajectoryBuffer,
@@ -1357,6 +1427,22 @@ final class MappingPipeline: @unchecked Sendable {
         lock.lock()
         wantSave = true
         lock.unlock()
+    }
+
+    var ghostFilterEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ghostFilterEnabledValue
+    }
+
+    @discardableResult
+    func toggleGhostFilter() -> Bool {
+        lock.lock()
+        ghostFilterEnabledValue.toggle()
+        if ghostFilterEnabledValue { wantReset = true }
+        let enabled = ghostFilterEnabledValue
+        lock.unlock()
+        return enabled
     }
 
     func snapshot() -> LiveSnapshot {
@@ -1422,6 +1508,8 @@ final class MappingPipeline: @unchecked Sendable {
         var previousFlowFrame: OrganizedRGBDFrame?
         var previousFlowDepth: FeatureDepthView?
         var previousFlowPose = Mat4.identity
+        var ghostHistory: [GhostDepthReference] = []
+        var lastGhostFilterEnabled = true
         var recoveryFramesRemaining = 0
         var predictionSigma: Float = 0.03
         var fps = 0.0
@@ -1432,9 +1520,15 @@ final class MappingPipeline: @unchecked Sendable {
             lock.lock()
             let doReset = wantReset
             let doSave = wantSave
+            let ghostEnabled = ghostFilterEnabledValue
             wantReset = false
             wantSave = false
             lock.unlock()
+
+            if ghostEnabled != lastGhostFilterEnabled {
+                ghostHistory.removeAll(keepingCapacity: true)
+                lastGhostFilterEnabled = ghostEnabled
+            }
 
             if doReset {
                 model.reset()
@@ -1458,6 +1552,7 @@ final class MappingPipeline: @unchecked Sendable {
                 previousFlowFrame = nil
                 previousFlowDepth = nil
                 previousFlowPose = .identity
+                ghostHistory.removeAll(keepingCapacity: true)
                 recoveryFramesRemaining = 0
                 predictionSigma = 0.03
                 lastVisualAssist = "off"
@@ -1798,23 +1893,65 @@ final class MappingPipeline: @unchecked Sendable {
                     previousFlowPose = pose
                 }
             }
+
+            var ghostKeepMask: [Bool]?
+            var dynamicPixelCount = 0
+            var ghostWarmup = false
+            if ghostEnabled, !lost, poseEstimateValid,
+                let finest = proc.rgbdPyramid.first
+            {
+                if ghostHistory.count >= 8, let reference = ghostHistory.first {
+                    let result = staticSceneMask(
+                        current: FeatureDepthView(finest), currentPose: pose,
+                        reference: reference)
+                    ghostKeepMask = result.keep
+                    dynamicPixelCount = result.rejected
+                } else {
+                    ghostWarmup = true
+                }
+            }
+
             if !lost, fusionAllowed, let tsdf, let organized = frame.organized,
                 let finest = proc.rgbdPyramid.first
             {
-                if !tsdf.integrate(
-                    depth: finest.depthMeters, rgba: organized.rgba,
-                    width: finest.width, height: finest.height,
-                    intrinsics: organized.intrinsics, cameraToWorld: pose)
-                {
-                    state = "tracking; TSDF GPU update failed"
+                if ghostWarmup {
+                    state = "ghost filter warming up \(ghostHistory.count)/8"
+                } else {
+                    var fusionDepth = finest.depthMeters
+                    if let ghostKeepMask {
+                        for index in fusionDepth.indices where !ghostKeepMask[index] {
+                            fusionDepth[index] = .nan
+                        }
+                    }
+                    if !tsdf.integrate(
+                        depth: fusionDepth, rgba: organized.rgba,
+                        width: finest.width, height: finest.height,
+                        intrinsics: organized.intrinsics, cameraToWorld: pose)
+                    {
+                        state = "tracking; TSDF GPU update failed"
+                    }
                 }
             }
-            // The display map records every accepted pose. The stricter
-            // fusion gate only controls the tracking model, so a valid pose
-            // is not silently discarded from the saved/main grid.
-            if !lost && poseEstimateValid {
-                map.insert(proc.live, pose: pose)
+
+            var displayPoints = proc.live
+            if ghostEnabled, let ghostKeepMask {
+                displayPoints = []
+                displayPoints.reserveCapacity(proc.live.count)
+                for (vertex, pixelIndex) in zip(proc.live, proc.livePixelIndices) {
+                    if ghostKeepMask[pixelIndex] { displayPoints.append(vertex) }
+                }
+            } else if ghostWarmup {
+                displayPoints = []
             }
+            if !lost && poseEstimateValid {
+                map.insert(displayPoints, pose: pose)
+            }
+            if ghostEnabled, !lost, poseEstimateValid, let finest = proc.rgbdPyramid.first {
+                ghostHistory.append(
+                    GhostDepthReference(depth: FeatureDepthView(finest), pose: pose))
+                if ghostHistory.count > 8 { ghostHistory.removeFirst() }
+            }
+            if ghostWarmup { state = "ghost filter warming up \(ghostHistory.count)/8" }
             if !lost {
                 trajectory.append(pose.translation3)
             }
@@ -1837,6 +1974,7 @@ final class MappingPipeline: @unchecked Sendable {
                 tsdfBlocks: tsdf?.blockCount ?? 0,
                 tsdfSurfacePoints: tsdf?.surfacePointCount ?? 0,
                 tsdfBlockOverflows: tsdf?.droppedBlockCount ?? 0,
+                ghostFilterEnabled: ghostEnabled, dynamicPixels: dynamicPixelCount,
                 visualInliers: visualInliers, visualAssist: visualAssist,
                 modelVoxels: model.count, state: state)
             lock.unlock()
@@ -1846,16 +1984,30 @@ final class MappingPipeline: @unchecked Sendable {
     private func saveMap() {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
-        let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("live_map_\(f.string(from: Date())).ply")
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let baseName = "live_map_\(f.string(from: Date()))"
         let msg: String
         do {
-            if let tsdf, tsdf.surfacePointCount > 0 {
-                try tsdf.saveSurface(to: url)
+            if let tsdf {
+                let vertices = tsdf.copyMeshVertices()
+                if !vertices.isEmpty {
+                    try MeshExporter.write(
+                        vertices: vertices,
+                        objURL: directory.appendingPathComponent("\(baseName).obj"),
+                        materialURL: directory.appendingPathComponent("\(baseName).mtl"),
+                        textureURL: directory.appendingPathComponent("\(baseName)_texture.png"))
+                    msg = "saved \(baseName).obj + texture atlas"
+                } else if tsdf.surfacePointCount > 0 {
+                    try tsdf.saveSurface(to: directory.appendingPathComponent("\(baseName).ply"))
+                    msg = "saved \(baseName).ply"
+                } else {
+                    try map.save(to: directory.appendingPathComponent("\(baseName).ply"))
+                    msg = "saved \(baseName).ply"
+                }
             } else {
-                try map.save(to: url)
+                try map.save(to: directory.appendingPathComponent("\(baseName).ply"))
+                msg = "saved \(baseName).ply"
             }
-            msg = "saved \(url.lastPathComponent)"
         } catch {
             msg = "save failed: \(error.localizedDescription)"
         }

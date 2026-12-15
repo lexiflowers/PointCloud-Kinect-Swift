@@ -7,7 +7,7 @@
 //   swift run -c release LiveMap --xfeat-model Artifacts/XFeat.mlpackage --vision-flow
 //
 // Controls: drag = orbit · right-drag = pan · scroll/pinch = zoom
-//           F = follow camera · R = reset map · S = save map as PLY
+//           F = follow · G = do-not-ghost · T = textured mesh · M = legacy overlay · V = live cloud · R = reset · S = save
 import AppKit
 import MetalKit
 
@@ -17,6 +17,7 @@ struct Options {
     var record: URL?
     var validateTSDF = false
     var validateVisionFlow = false
+    var validateGhostFilter = false
     var xfeatModel: URL?
     var visionFlow = false
     var fps: Double = 15
@@ -32,6 +33,8 @@ struct Options {
                 o.validateTSDF = true
             case "--validate-vision-flow":
                 o.validateVisionFlow = true
+            case "--validate-ghost-filter":
+                o.validateGhostFilter = true
             case "--xfeat-model" where i + 1 < a.count:
                 i += 1
                 o.xfeatModel = URL(fileURLWithPath: (a[i] as NSString).expandingTildeInPath)
@@ -106,6 +109,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fail("Metal is not available on this Mac.")
         }
         let opts = Options.parse()
+        if opts.validateGhostFilter {
+            let width = 64
+            let height = 48
+            let intrinsics = CameraIntrinsics(fx: 60, fy: 60, cx: 31.5, cy: 23.5)
+            let referenceDepth = [Float](repeating: 1, count: width * height)
+            var currentDepth = referenceDepth
+            for y in 14..<32 {
+                for x in 24..<40 { currentDepth[y * width + x] = 0.7 }
+            }
+            let current = FeatureDepthView(
+                width: width, height: height, fx: intrinsics.fx, fy: intrinsics.fy,
+                cx: intrinsics.cx, cy: intrinsics.cy, depth: currentDepth)
+            let reference = GhostDepthReference(
+                depth: FeatureDepthView(
+                    width: width, height: height, fx: intrinsics.fx, fy: intrinsics.fy,
+                    cx: intrinsics.cx, cy: intrinsics.cy, depth: referenceDepth),
+                pose: .identity)
+            let result = staticSceneMask(
+                current: current, currentPose: .identity, reference: reference)
+            let staticSample = 5 * width + 5
+            let movingSample = 22 * width + 32
+            guard result.keep[staticSample], !result.keep[movingSample], result.rejected >= 200
+            else {
+                fputs(
+                    "Do-not-ghost validation failed to reject the synthetic moving object.\n",
+                    stderr)
+                exit(1)
+            }
+            print(
+                "Do-not-ghost validation passed: \(result.rejected) moving pixels rejected; static background retained."
+            )
+            exit(0)
+        }
         if opts.validateVisionFlow {
             let width = 512
             let height = 424
@@ -213,6 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     depth: depth, rgba: rgba, width: width, height: height,
                     intrinsics: intrinsics, cameraToWorld: .identity),
                 tsdf.surfacePointCount > 0,
+                tsdf.meshVertexCount > 0,
+                tsdf.meshVertexCount % 3 == 0,
                 let color = tsdf.firstSurfaceColor(),
                 (color & 0xFF) >= 200,
                 ((color >> 8) & 0xFF) <= 80,
@@ -221,8 +259,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 fputs("Metal TSDF synthetic colored-plane integration failed.\n", stderr)
                 exit(1)
             }
+            let meshVertices = tsdf.copyMeshVertices()
+            var consistentWinding = true
+            for index in stride(from: 0, to: meshVertices.count, by: 3) {
+                let a = meshVertices[index].position
+                let b = meshVertices[index + 1].position
+                let c = meshVertices[index + 2].position
+                let normal = simd_cross(b - a, c - a)
+                if simd_length_squared(normal) < 1e-10 || normal.z >= 0 {
+                    consistentWinding = false
+                    break
+                }
+            }
+            guard consistentWinding else {
+                fputs("Metal TSDF mesh winding validation failed.\n", stderr)
+                exit(1)
+            }
+            let exportDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LiveMapMeshValidation-\(UUID().uuidString)")
+            let objURL = exportDirectory.appendingPathComponent("plane.obj")
+            let materialURL = exportDirectory.appendingPathComponent("plane.mtl")
+            let textureURL = exportDirectory.appendingPathComponent("plane.png")
+            do {
+                try FileManager.default.createDirectory(
+                    at: exportDirectory, withIntermediateDirectories: true)
+                try MeshExporter.write(
+                    vertices: meshVertices, objURL: objURL,
+                    materialURL: materialURL, textureURL: textureURL)
+                let obj = try String(contentsOf: objURL, encoding: .utf8)
+                let pngHeader = try Data(contentsOf: textureURL).prefix(8)
+                guard obj.contains("\nf "), obj.contains("\nvn "),
+                    pngHeader == Data([137, 80, 78, 71, 13, 10, 26, 10]),
+                    FileManager.default.fileExists(atPath: materialURL.path)
+                else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try FileManager.default.removeItem(at: exportDirectory)
+            } catch {
+                try? FileManager.default.removeItem(at: exportDirectory)
+                fputs(
+                    "OBJ/texture atlas export validation failed: \(error.localizedDescription)\n",
+                    stderr)
+                exit(1)
+            }
             print(
-                "Metal TSDF validation passed: \(tsdf.blockCount) blocks, \(tsdf.surfacePointCount) colored surface points."
+                "Metal TSDF validation passed: \(tsdf.blockCount) blocks, \(tsdf.surfacePointCount) colored surface points, \(tsdf.meshVertexCount / 3) consistently wound colored mesh triangles, OBJ/PNG atlas export passed."
             )
             exit(0)
         }
@@ -317,7 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         label.drawsBackground = true
         label.backgroundColor = NSColor(white: 0, alpha: 0.5)
         label.maximumNumberOfLines = 0
-        label.frame = NSRect(x: 12, y: rect.height - 86, width: 820, height: 74)
+        label.frame = NSRect(x: 12, y: rect.height - 202, width: 1060, height: 190)
         label.autoresizingMask = [.minYMargin]
         container.addSubview(label)
 
@@ -342,7 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "r": pipeline.requestReset()
         case "s": pipeline.requestSave()
         case "f": renderer.camera.follow.toggle()
+        case "g": _ = pipeline.toggleGhostFilter()
+        case "t": renderer.showTexturedMesh.toggle()
         case "m": renderer.showLegacyMap.toggle()
+        case "v": renderer.showLiveFrame.toggle()
         default: break
         }
     }
@@ -351,15 +435,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let s = pipeline.snapshot()
         let st = s.stats
         label.stringValue = """
-             \(pipeline.source.name)  ·  \(st.state)\(s.note.isEmpty ? "" : "  ·  \(s.note)")
+             \(pipeline.source.name)  ·  \(st.state)  ·  render: \(renderer.showTexturedMesh ? "textured mesh" : "point cloud")\(s.note.isEmpty ? "" : "  ·  \(s.note)")
                \(String(format: "%4.1f fps   %5.1f ms/frame   inliers %3.0f%%   map %d pts   model %d voxels",
                    st.fps, st.processMs, st.inlierRatio * 100, st.mapPoints, st.modelVoxels))
              ICP RMS: \(String(format: "%5.1f mm", st.residualRMS * 1000))   Hessian λmin/λmax: \(String(format: "%.3g", st.hessianConditionRatio))   fusion: \(st.fusionAllowed ? "on" : "gated")
-             TSDF: \(st.tsdfBlocks) blocks · \(st.tsdfSurfacePoints) surface pts · \(st.tsdfBlockOverflows) block overflows
+             TSDF: \(st.tsdfBlocks) blocks · \(st.tsdfSurfacePoints) surface pts · \((pipeline.tsdf?.meshVertexCount ?? 0) / 3) mesh tris\(pipeline.tsdf?.meshWasTruncated == true ? " (TRUNCATED)" : "") · \(st.tsdfBlockOverflows) block overflows
+             do-not-ghost: \(st.ghostFilterEnabled ? "on" : "off") · rejected \(st.dynamicPixels) moving pixels · G toggles (enable resets map)
              visual assist: \(st.visualAssist) · RANSAC inliers: \(st.visualInliers)
              sensor sequence: \(st.sequence)   skipped: \(st.droppedFrames)   recording drops: \(st.recordingDrops)
-             follow: \(renderer.camera.follow ? "on" : "off")
-             drag orbit · right-drag pan · scroll/pinch zoom · F follow · M legacy map · R reset · S save PLY
+                         KEY BINDINGS
+                             F  Follow camera (\(renderer.camera.follow ? "on" : "off")) · G  Toggle do-not-ghost (re-enable resets map) · T  Toggle textured-mesh/point-cloud view
+                             M  Toggle legacy-map overlay · V  Toggle live-cloud diagnostic · R  Reset map/replay · S  Save mesh + texture
+                         MOUSE  Drag orbit · right-drag pan · scroll/pinch zoom
             """
     }
 

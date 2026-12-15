@@ -29,6 +29,21 @@ private let shaderSource = """
         float4 color;
     };
 
+    struct MeshOut { float4 position [[position]]; float4 color; };
+
+    vertex MeshOut meshVertex(uint vid [[vertex_id]],
+                              const device MapVertex* verts [[buffer(0)]],
+                              constant Uniforms& u [[buffer(1)]]) {
+        MapVertex v = verts[vid];
+        MeshOut o;
+        o.position = u.viewProj * (u.model * float4(float3(v.pos), 1.0));
+        float3 c = float3(v.color.rgb) / 255.0;
+        o.color = float4(mix(c, u.tint.rgb, u.tintMix), 1.0);
+        return o;
+    }
+
+    fragment float4 meshFragment(MeshOut in [[stage_in]]) { return in.color; }
+
     vertex PointOut pointVertex(uint vid [[vertex_id]],
                                 const device MapVertex* verts [[buffer(0)]],
                                 constant Uniforms& u [[buffer(1)]]) {
@@ -100,15 +115,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pointPipeline: MTLRenderPipelineState
+    private let meshPipeline: MTLRenderPipelineState
     private let linePipeline: MTLRenderPipelineState
     private let depthState: MTLDepthStencilState
     private let pipeline: MappingPipeline
     private var liveBuffers: [MTLBuffer]
     private var tsdfSurfaceBuffers: [MTLBuffer]
+    private var tsdfMeshBuffers: [MTLBuffer]
     private var frameIndex = 0
     private let inflight = DispatchSemaphore(value: 3)
     private let liveCapacity = 512 * 424
+    var showTexturedMesh = false
     var showLegacyMap = false
+    var showLiveFrame = false
 
     /// Camera frame is x-right, y-down, z-forward. Rotating 180° about X shows it y-up.
     private let display = Mat4(
@@ -139,6 +158,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             return try device.makeRenderPipelineState(descriptor: d)
         }
         pointPipeline = try make("pointVertex", "pointFragment")
+        meshPipeline = try make("meshVertex", "meshFragment")
         linePipeline = try make("lineVertex", "lineFragment")
 
         let ds = MTLDepthStencilDescriptor()
@@ -162,6 +182,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard tsdfSurfaceBuffers.count == 3 else {
             throw SetupError(message: "TSDF surface buffers")
         }
+        tsdfMeshBuffers = (0..<3).compactMap { _ in
+            device.makeBuffer(
+                length: MetalTSDF.maxMeshVertices * MemoryLayout<MapVertex>.stride,
+                options: .storageModeShared)
+        }
+        guard tsdfMeshBuffers.count == 3 else { throw SetupError(message: "TSDF mesh buffers") }
         super.init()
     }
 
@@ -187,6 +213,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let tsdfSurfaceCount =
             pipeline.tsdf?.copySurface(
                 to: tsdfSurfaceBuffer, capacity: MetalTSDF.maxSurfacePoints) ?? 0
+        let tsdfMeshBuffer = tsdfMeshBuffers[ringIndex]
+        let tsdfMeshCount =
+            pipeline.tsdf?.copyMesh(
+                to: tsdfMeshBuffer, capacity: MetalTSDF.maxMeshVertices) ?? 0
         let liveCount = min(snap.live.count, liveCapacity)
         if liveCount > 0 {
             snap.live.withUnsafeBytes { src in
@@ -207,10 +237,17 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         enc.setDepthStencilState(depthState)
 
-        // Fused TSDF surface, with the original first-point map as fallback/debug view.
-        enc.setRenderPipelineState(pointPipeline)
+        // Default to the original accumulated point cloud. T switches to the
+        // fused TSDF mesh; its point surface remains a startup fallback.
         let mapCount = pipeline.map.publishedCount
-        if tsdfSurfaceCount > 0 {
+        if showTexturedMesh, tsdfMeshCount > 0 {
+            enc.setRenderPipelineState(meshPipeline)
+            var u = Uniforms(viewProj: vp, model: display, tint: .zero, pointSize: 0, tintMix: 0)
+            enc.setVertexBuffer(tsdfMeshBuffer, offset: 0, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: tsdfMeshCount)
+        } else if showTexturedMesh, tsdfSurfaceCount > 0 {
+            enc.setRenderPipelineState(pointPipeline)
             var u = Uniforms(
                 viewProj: vp, model: display, tint: .zero,
                 pointSize: 5 * scale, tintMix: 0)
@@ -218,7 +255,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
             enc.drawPrimitives(type: .point, vertexStart: 0, vertexCount: tsdfSurfaceCount)
         }
-        if (tsdfSurfaceCount == 0 || showLegacyMap) && mapCount > 0 {
+        if (!showTexturedMesh || (tsdfMeshCount == 0 && tsdfSurfaceCount == 0)
+            || (showTexturedMesh && showLegacyMap)) && mapCount > 0
+        {
+            enc.setRenderPipelineState(pointPipeline)
             var u = Uniforms(
                 viewProj: vp, model: display, tint: .zero,
                 pointSize: 5 * scale, tintMix: 0)
@@ -227,12 +267,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .point, vertexStart: 0, vertexCount: mapCount)
         }
 
-        // Live frame, tinted (cyan = tracking, red = lost).
-        if liveCount > 0 {
+        // The dense live cloud otherwise becomes a screen-aligned opaque square
+        // over the accumulated mesh. Keep it as an opt-in tracking diagnostic.
+        if showLiveFrame, liveCount > 0 {
             let tint: SIMD4<Float> = snap.lost ? SIMD4(1, 0.2, 0.2, 1) : SIMD4(0.2, 0.9, 1, 1)
             var u = Uniforms(
                 viewProj: vp, model: cameraModel, tint: tint,
-                pointSize: 6 * scale, tintMix: 0.45)
+                pointSize: 1.25 * scale, tintMix: 0.2)
             enc.setVertexBuffer(liveBuf, offset: 0, index: 0)
             enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
             enc.drawPrimitives(type: .point, vertexStart: 0, vertexCount: liveCount)

@@ -23,6 +23,8 @@ final class MetalTSDF: @unchecked Sendable {
     private static let truncation: Float = 0.04
     private static let maxWeight: Float = 64
     static let maxSurfacePoints = 300_000
+    static let maxMeshVertices = 3_145_728 * 3  // 1,048,576 * 3 triangles; bounds GPU mesh memory.
+    private static let meshRefreshInterval: UInt64 = 8
 
     private struct FusionParams {
         var counts: SIMD4<UInt32>  // width, height, active block count, allocated block count
@@ -36,23 +38,34 @@ final class MetalTSDF: @unchecked Sendable {
         var volume: SIMD4<Float>  // voxel size, surface band, padding, padding
     }
 
+    private struct MeshParams {
+        var counts: SIMD4<UInt32>  // allocated blocks, max vertices, voxels per block, padding
+        var volume: SIMD4<Float>  // voxel size, padding, padding, padding
+    }
+
     let buffer: MTLBuffer
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let fusionPipeline: MTLComputePipelineState
     private let extractionPipeline: MTLComputePipelineState
+    private let meshPipeline: MTLComputePipelineState
     private let coordinateBuffer: MTLBuffer
+    private let neighborBuffer: MTLBuffer
     private let activeSlotBuffer: MTLBuffer
     private let depthBuffer: MTLBuffer
     private let colorBuffer: MTLBuffer
     private let surfaceCounter: MTLBuffer
     private let surfaceBuffer: MTLBuffer
+    private let meshCounter: MTLBuffer
+    private let meshBuffer: MTLBuffer
     private let maxBlocks: Int
     private let maxDepthPixels: Int
     private let lock = NSLock()
     private var slots: [TSDFBlockKey: Int32] = [:]
     private var allocatedCount = 0
     private var publishedSurfaceCount = 0
+    private var publishedMeshVertexCount = 0
+    private var publishedMeshTruncated = false
     private var blockOverflows: UInt64 = 0
     private var integrationFrames: UInt64 = 0
 
@@ -66,6 +79,18 @@ final class MetalTSDF: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return publishedSurfaceCount
+    }
+
+    var meshVertexCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return publishedMeshVertexCount
+    }
+
+    var meshWasTruncated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return publishedMeshTruncated
     }
 
     func firstSurfaceColor() -> UInt32? {
@@ -92,6 +117,9 @@ final class MetalTSDF: @unchecked Sendable {
             let coordinates = device.makeBuffer(
                 length: maxBlocks * MemoryLayout<SIMD4<Int32>>.stride,
                 options: .storageModeShared),
+            let neighbors = device.makeBuffer(
+                length: maxBlocks * 27 * MemoryLayout<Int32>.stride,
+                options: .storageModeShared),
             let activeSlots = device.makeBuffer(
                 length: maxBlocks * MemoryLayout<Int32>.stride,
                 options: .storageModeShared),
@@ -105,23 +133,35 @@ final class MetalTSDF: @unchecked Sendable {
             let surface = device.makeBuffer(
                 length: Self.maxSurfacePoints * MemoryLayout<MapVertex>.stride,
                 options: .storageModeShared),
+            let meshCount = device.makeBuffer(length: 4, options: .storageModeShared),
+            let mesh = device.makeBuffer(
+                length: Self.maxMeshVertices * MemoryLayout<MapVertex>.stride,
+                options: .storageModeShared),
             let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
             let fuseFunction = library.makeFunction(name: "fuseTSDF"),
             let extractFunction = library.makeFunction(name: "extractSurface"),
+            let meshFunction = library.makeFunction(name: "extractMesh"),
             let fusePipeline = try? device.makeComputePipelineState(function: fuseFunction),
-            let extractPipeline = try? device.makeComputePipelineState(function: extractFunction)
+            let extractPipeline = try? device.makeComputePipelineState(function: extractFunction),
+            let meshPipeline = try? device.makeComputePipelineState(function: meshFunction)
         else { return nil }
 
         self.queue = queue
         buffer = tsdf
         coordinateBuffer = coordinates
+        neighborBuffer = neighbors
         activeSlotBuffer = activeSlots
         depthBuffer = depth
         colorBuffer = colors
         surfaceCounter = counter
         surfaceBuffer = surface
+        meshCounter = meshCount
+        meshBuffer = mesh
         fusionPipeline = fusePipeline
         extractionPipeline = extractPipeline
+        self.meshPipeline = meshPipeline
+        neighbors.contents().bindMemory(to: Int32.self, capacity: maxBlocks * 27)
+            .initialize(repeating: -1, count: maxBlocks * 27)
         tsdf.contents().initializeMemory(
             as: UInt8.self, repeating: 0,
             count: maxBlocks * Self.voxelsPerBlock * MemoryLayout<TSDFVoxel>.stride)
@@ -141,9 +181,11 @@ final class MetalTSDF: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
+        let previousBlockCount = allocatedCount
         let active = allocateBlocks(
             depth: depth, width: width, height: height,
             intrinsics: intrinsics, cameraToWorld: cameraToWorld)
+        if allocatedCount != previousBlockCount { rebuildBlockNeighbors() }
         depth.withUnsafeBytes { source in
             depthBuffer.contents().copyMemory(from: source.baseAddress!, byteCount: source.count)
         }
@@ -192,11 +234,41 @@ final class MetalTSDF: @unchecked Sendable {
             count: allocatedCount * Self.voxelsPerBlock)
         extract.endEncoding()
 
+        let refreshMesh =
+            integrationFrames % Self.meshRefreshInterval == 0
+            || publishedMeshVertexCount == 0
+        if refreshMesh {
+            meshCounter.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+            guard let meshEncoder = command.makeComputeCommandEncoder() else { return false }
+            meshEncoder.setComputePipelineState(meshPipeline)
+            meshEncoder.setBuffer(buffer, offset: 0, index: 0)
+            meshEncoder.setBuffer(coordinateBuffer, offset: 0, index: 1)
+            meshEncoder.setBuffer(neighborBuffer, offset: 0, index: 2)
+            meshEncoder.setBuffer(meshBuffer, offset: 0, index: 3)
+            meshEncoder.setBuffer(meshCounter, offset: 0, index: 4)
+            var meshParams = MeshParams(
+                counts: SIMD4(
+                    UInt32(allocatedCount), UInt32(Self.maxMeshVertices),
+                    UInt32(Self.voxelsPerBlock), 0),
+                volume: SIMD4(Self.voxelSize, 0, 0, 0))
+            meshEncoder.setBytes(&meshParams, length: MemoryLayout<MeshParams>.stride, index: 5)
+            dispatch(
+                meshEncoder, pipeline: meshPipeline,
+                count: allocatedCount * Self.voxelsPerBlock)
+            meshEncoder.endEncoding()
+        }
+
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else { return false }
         publishedSurfaceCount = min(
             Int(surfaceCounter.contents().load(as: UInt32.self)), Self.maxSurfacePoints)
+        if refreshMesh {
+            let attemptedVertices = Int(meshCounter.contents().load(as: UInt32.self))
+            publishedMeshVertexCount = min(
+                attemptedVertices, Self.maxMeshVertices)
+            publishedMeshTruncated = attemptedVertices > Self.maxMeshVertices
+        }
         integrationFrames &+= 1
         return true
     }
@@ -212,6 +284,26 @@ final class MetalTSDF: @unchecked Sendable {
             from: surfaceBuffer.contents(),
             byteCount: count * MemoryLayout<MapVertex>.stride)
         return count
+    }
+
+    func copyMesh(to destination: MTLBuffer, capacity: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let count = min(publishedMeshVertexCount, capacity)
+        guard count > 0 else { return 0 }
+        destination.contents().copyMemory(
+            from: meshBuffer.contents(),
+            byteCount: count * MemoryLayout<MapVertex>.stride)
+        return count
+    }
+
+    func copyMeshVertices() -> [MapVertex] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard publishedMeshVertexCount > 0 else { return [] }
+        let pointer = meshBuffer.contents().bindMemory(
+            to: MapVertex.self, capacity: publishedMeshVertexCount)
+        return Array(UnsafeBufferPointer(start: pointer, count: publishedMeshVertexCount))
     }
 
     func saveSurface(to url: URL) throws {
@@ -263,6 +355,11 @@ final class MetalTSDF: @unchecked Sendable {
         slots.removeAll(keepingCapacity: true)
         allocatedCount = 0
         publishedSurfaceCount = 0
+        publishedMeshVertexCount = 0
+        publishedMeshTruncated = false
+        let neighbors = neighborBuffer.contents().bindMemory(
+            to: Int32.self, capacity: maxBlocks * 27)
+        for index in 0..<(maxBlocks * 27) { neighbors[index] = -1 }
         blockOverflows = 0
         integrationFrames = 0
     }
@@ -323,6 +420,26 @@ final class MetalTSDF: @unchecked Sendable {
         return active.sorted()
     }
 
+    private func rebuildBlockNeighbors() {
+        let coordinates = coordinateBuffer.contents().bindMemory(
+            to: SIMD4<Int32>.self, capacity: maxBlocks)
+        let neighbors = neighborBuffer.contents().bindMemory(
+            to: Int32.self, capacity: maxBlocks * 27)
+        for slot in 0..<allocatedCount {
+            let block = coordinates[slot]
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    for dz in -1...1 {
+                        let key = TSDFBlockKey(
+                            x: block.x + Int32(dx), y: block.y + Int32(dy), z: block.z + Int32(dz))
+                        let index = slot * 27 + (dx + 1) * 9 + (dy + 1) * 3 + dz + 1
+                        neighbors[index] = slots[key] ?? -1
+                    }
+                }
+            }
+        }
+    }
+
     private func dispatch(
         _ encoder: MTLComputeCommandEncoder,
         pipeline: MTLComputePipelineState, count: Int
@@ -347,6 +464,69 @@ final class MetalTSDF: @unchecked Sendable {
         struct ExtractionParams { uint4 counts; float4 volume; };
         struct TSDFVoxel { float4 sdfWeight; float4 colorWeight; };
         struct SurfaceVertex { packed_float3 position; uchar4 color; };
+        struct MeshSample { float sdf; float weight; float3 color; float colorWeight; float3 position; };
+
+        constant int3 cubeCorners[8] = {
+            int3(0,0,0), int3(1,0,0), int3(1,1,0), int3(0,1,0),
+            int3(0,0,1), int3(1,0,1), int3(1,1,1), int3(0,1,1)
+        };
+        constant ushort tetrahedra[24] = {
+            0,5,1,6, 0,1,2,6, 0,2,3,6,
+            0,3,7,6, 0,7,4,6, 0,4,5,6
+        };
+
+        inline MeshSample readMeshSample(
+            uint slot, int3 local, int3 corner,
+            const device TSDFVoxel* tsdf,
+            const device int* blockNeighbors,
+            const device int4* blockCoordinates,
+            float voxelSize) {
+            const int3 q = local + corner;
+            const int3 delta = q / 8;
+            const int3 sampleLocal = q - delta * 8;
+            const uint neighborIndex = slot * 27
+                + uint(delta.x + 1) * 9 + uint(delta.y + 1) * 3 + uint(delta.z + 1);
+            const int sampleSlot = blockNeighbors[neighborIndex];
+            if (sampleSlot < 0) return MeshSample{1.0, 0.0, float3(185,205,220), 0.0, float3(0)};
+            const uint localIndex = uint(sampleLocal.x + sampleLocal.y * 8 + sampleLocal.z * 64);
+            const TSDFVoxel value = tsdf[uint(sampleSlot) * 512 + localIndex];
+            const int3 globalVoxel = blockCoordinates[sampleSlot].xyz * 8 + sampleLocal;
+            return MeshSample{
+                value.sdfWeight.x, value.sdfWeight.y, value.colorWeight.xyz,
+                value.colorWeight.w, (float3(globalVoxel) + 0.5) * voxelSize
+            };
+        }
+
+        inline SurfaceVertex interpolateVertex(MeshSample a, MeshSample b) {
+            const float denominator = a.sdf - b.sdf;
+            const float t = abs(denominator) > 1e-8 ? clamp(a.sdf / denominator, 0.0, 1.0) : 0.5;
+            float3 color;
+            if (a.colorWeight > 0.0 && b.colorWeight > 0.0) color = mix(a.color, b.color, t);
+            else if (a.colorWeight > 0.0) color = a.color;
+            else if (b.colorWeight > 0.0) color = b.color;
+            else color = float3(185,205,220);
+            return SurfaceVertex{
+                packed_float3(mix(a.position, b.position, t)),
+                uchar4(uchar3(clamp(round(color), float3(0), float3(255))), 255)
+            };
+        }
+
+        inline void emitMeshTriangle(
+            SurfaceVertex a, SurfaceVertex b, SurfaceVertex c,
+            float3 orientation,
+            device SurfaceVertex* vertices, device atomic_uint* outputCount, uint capacity) {
+            if (dot(cross(float3(b.position) - float3(a.position),
+                          float3(c.position) - float3(a.position)), orientation) < 0.0) {
+                const SurfaceVertex swap = b;
+                b = c;
+                c = swap;
+            }
+            const uint base = atomic_fetch_add_explicit(outputCount, 3, memory_order_relaxed);
+            if (base + 2 >= capacity) return;
+            vertices[base] = a;
+            vertices[base + 1] = b;
+            vertices[base + 2] = c;
+        }
 
         kernel void fuseTSDF(
             device TSDFVoxel* tsdf [[buffer(0)]],
@@ -420,6 +600,81 @@ final class MetalTSDF: @unchecked Sendable {
                 ? uchar3(clamp(round(value.colorWeight.xyz), float3(0.0), float3(255.0)))
                 : uchar3(185, 205, 220);
             vertices[outputIndex].color = uchar4(color, 255);
+        }
+
+        kernel void extractMesh(
+            const device TSDFVoxel* tsdf [[buffer(0)]],
+            const device int4* blockCoordinates [[buffer(1)]],
+            const device int* blockNeighbors [[buffer(2)]],
+            device SurfaceVertex* vertices [[buffer(3)]],
+            device atomic_uint* outputCount [[buffer(4)]],
+            constant ExtractionParams& p [[buffer(5)]],
+            uint tid [[thread_position_in_grid]]) {
+            const uint voxelsPerBlock = p.counts.z;
+            const uint total = p.counts.x * voxelsPerBlock;
+            if (tid >= total) return;
+            const uint slot = tid / voxelsPerBlock;
+            const uint localIndex = tid % voxelsPerBlock;
+            const int3 local = int3(localIndex & 7, (localIndex >> 3) & 7, (localIndex >> 6) & 7);
+            MeshSample samples[8];
+            bool valid = true;
+            bool hasNegative = false;
+            bool hasPositive = false;
+            for (uint corner = 0; corner < 8; ++corner) {
+                samples[corner] = readMeshSample(
+                    slot, local, cubeCorners[corner], tsdf, blockNeighbors,
+                    blockCoordinates, p.volume.x);
+                valid = valid && samples[corner].weight >= 1.0;
+                hasNegative = hasNegative || samples[corner].sdf < 0.0;
+                hasPositive = hasPositive || samples[corner].sdf >= 0.0;
+            }
+            if (!valid || !hasNegative || !hasPositive) return;
+
+            for (uint tetra = 0; tetra < 6; ++tetra) {
+                int inside[4];
+                int outside[4];
+                int insideCount = 0;
+                int outsideCount = 0;
+                float3 insideCenter = float3(0);
+                float3 outsideCenter = float3(0);
+                for (uint corner = 0; corner < 4; ++corner) {
+                    const int index = int(tetrahedra[tetra * 4 + corner]);
+                    if (samples[index].sdf < 0.0) {
+                        inside[insideCount++] = index;
+                        insideCenter += samples[index].position;
+                    } else {
+                        outside[outsideCount++] = index;
+                        outsideCenter += samples[index].position;
+                    }
+                }
+                if (insideCount > 0) insideCenter /= float(insideCount);
+                if (outsideCount > 0) outsideCenter /= float(outsideCount);
+                const float3 orientation = outsideCenter - insideCenter;
+                if (insideCount == 1) {
+                    const int a = inside[0];
+                    emitMeshTriangle(
+                        interpolateVertex(samples[a], samples[outside[0]]),
+                        interpolateVertex(samples[a], samples[outside[1]]),
+                        interpolateVertex(samples[a], samples[outside[2]]),
+                        orientation,
+                        vertices, outputCount, p.counts.y);
+                } else if (insideCount == 3) {
+                    const int a = outside[0];
+                    emitMeshTriangle(
+                        interpolateVertex(samples[a], samples[inside[0]]),
+                        interpolateVertex(samples[a], samples[inside[1]]),
+                        interpolateVertex(samples[a], samples[inside[2]]),
+                        orientation,
+                        vertices, outputCount, p.counts.y);
+                } else if (insideCount == 2) {
+                    const SurfaceVertex ac = interpolateVertex(samples[inside[0]], samples[outside[0]]);
+                    const SurfaceVertex ad = interpolateVertex(samples[inside[0]], samples[outside[1]]);
+                    const SurfaceVertex bc = interpolateVertex(samples[inside[1]], samples[outside[0]]);
+                    const SurfaceVertex bd = interpolateVertex(samples[inside[1]], samples[outside[1]]);
+                    emitMeshTriangle(ac, ad, bc, orientation, vertices, outputCount, p.counts.y);
+                    emitMeshTriangle(ad, bd, bc, orientation, vertices, outputCount, p.counts.y);
+                }
+            }
         }
         """
 }

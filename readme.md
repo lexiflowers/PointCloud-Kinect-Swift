@@ -30,7 +30,7 @@ export PKG_CONFIG_PATH="$HOME/.local/libfreenect2/lib/pkgconfig:$PKG_CONFIG_PATH
 swift build
 ```
 
-LiveMap supports organized Kinect RGB-D recording and deterministic replay:
+LiveMap supports organised Kinect RGB-D recording and deterministic replay:
 
 ```text
 swift run -c release LiveMap --record ~/captures/run-001
@@ -46,14 +46,28 @@ available with `--replay <directory>`.
 LiveMap fuses accepted depth frames into a bounded sparse TSDF on the Metal GPU.
 The first implementation uses CPU-managed 8³ voxel blocks (1 cm voxels, 4 cm
 truncation, capped integration weights), fuses registered RGB into near-surface
-voxels, and renders the extracted colored zero-band surface as points. `M`
-toggles the legacy append-only point map for comparison. The colored TSDF surface
-is written by the normal map-save action. This is a point-surface preview, not a
-triangle mesh; block allocation and tracking remain CPU-side, and GPU integration
-currently waits synchronously for each frame.
+voxels, and periodically extracts a coloured triangle surface with a Metal
+marching-tetrahedra pass. The renderer displays triangles when available and
+retains the point surface as a startup/debug fallback. The original accumulated
+point cloud is the default view; press `T` to switch to the TSDF mesh/texture
+view. In texture mode, `M` toggles the legacy append-only point map overlay.
+Press `S` to save a UV-mapped OBJ, MTL, and
+PNG atlas; each triangle gets its own atlas tile populated from fused TSDF RGB.
+This is a first vertex-colour-derived atlas, not view-selected source-image
+texturing. Mesh output is capped at 1,048,576 triangles, refreshed every eight
+accepted integrations, and exports larger atlases as multiple PNG pages. The HUD
+marks mesh output as `TRUNCATED` if the cap is reached. Block allocation and tracking remain CPU-side, and GPU
+integration currently waits synchronously for each frame.
 
-Run the headless Metal smoke test to compile the kernels and fuse a synthetic
-plane (requires a Metal-capable Mac):
+Do-not-ghost filtering is enabled by default for organised RGB-D. It compares
+depth against an eight-accepted-frame-old, pose-aligned view, excludes pixels
+whose surface moved, and warms up for eight frames before adding to the visible
+map. Press `G` to toggle it; enabling it resets the accumulated map so previously
+fused moving-object trails are cleared. Run `--validate-ghost-filter` for the
+synthetic foreground-motion check.
+
+Run the headless Metal smoke test to compile the kernels, fuse a synthetic plane,
+and assert colored mesh triangles are generated (requires a Metal-capable Mac):
 
 ```text
 swift run -c release LiveMap --validate-tsdf
